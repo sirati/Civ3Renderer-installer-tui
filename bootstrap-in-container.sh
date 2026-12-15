@@ -154,14 +154,51 @@ if [ -n "$JOBS" ]; then
 fi
 
 out_path=""
+fetch_total=0
+fetch_done=0
+build_total=0
+build_done=0
 while IFS= read -r line; do
-  log_msg "$line"
-  if [[ "$line" == /nix/store/* ]]; then
-    out_path="$line"
-  elif [[ "$line" == *"copying path"* ]]; then
-    (( SUB_PCT < 75 )) && SUB_PCT=$((SUB_PCT + 3))
-  elif [[ "$line" == *"building"* ]]; then
-    SUB_PCT=85
+  clean="${line//$'\r'/}"
+  printf '%s\n' "$clean" >> "$LOG_FILE" 2>/dev/null || true
+  if [[ "$clean" == /nix/store/* ]]; then
+    out_path="$clean"
+    continue
+  fi
+  if [[ "$clean" =~ these[[:space:]]+([0-9]+)[[:space:]]+paths[[:space:]]+will[[:space:]]+be[[:space:]]+fetched ]]; then
+    fetch_total="${BASH_REMATCH[1]}"
+    ACT="Downloading ${fetch_total} Nix packages..."
+    SUB_PCT=35
+    log_msg "Downloading ${fetch_total} packages..."
+  elif [[ "$clean" =~ these[[:space:]]+([0-9]+)[[:space:]]+derivations[[:space:]]+will[[:space:]]+be[[:space:]]+built ]]; then
+    build_total="${BASH_REMATCH[1]}"
+    log_msg "Building ${build_total} package(s)..."
+  elif [[ "$clean" =~ copying[[:space:]]+path[[:space:]]+\'/nix/store/[0-9a-z]+-([^\']+)\' ]]; then
+    pkg="${BASH_REMATCH[1]}"
+    fetch_done=$((fetch_done + 1))
+    if (( fetch_total > 0 )); then
+      SUB_PCT=$(( 35 + (fetch_done * 40) / fetch_total ))
+      (( SUB_PCT > 75 )) && SUB_PCT=75
+      ACT="Downloading (${fetch_done}/${fetch_total}): ${pkg}"
+    else
+      (( SUB_PCT < 75 )) && SUB_PCT=$((SUB_PCT + 2))
+      ACT="Downloading: ${pkg}"
+    fi
+    log_msg "Fetching ${pkg}"
+  elif [[ "$clean" =~ building[[:space:]]+\'/nix/store/[0-9a-z]+-([^\']+)\.drv\' ]]; then
+    pkg="${BASH_REMATCH[1]}"
+    build_done=$((build_done + 1))
+    if (( build_total > 0 )); then
+      SUB_PCT=$(( 75 + (build_done * 18) / build_total ))
+      (( SUB_PCT > 93 )) && SUB_PCT=93
+      ACT="Compiling (${build_done}/${build_total}): ${pkg}"
+    else
+      SUB_PCT=85
+      ACT="Compiling: ${pkg}"
+    fi
+    log_msg "Compiling ${pkg}"
+  elif [[ "$clean" == *"error:"* ]] || [[ "$clean" == *"warning:"* ]]; then
+    log_msg "$clean"
   fi
 done < <(nix --extra-experimental-features 'nix-command flakes' --option sandbox false \
   "${NIX_JOB_ARGS[@]}" \
