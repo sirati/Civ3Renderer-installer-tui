@@ -75,6 +75,7 @@ struct Cli {
     no_sandbox: bool,
     skip_self_update: bool,
     reuse_saved: bool,
+    update_only: bool,
     yes: bool,
     no_tui: bool,
     dry_run: bool,
@@ -1171,32 +1172,143 @@ fn maybe_self_update(cli: &Cli, tui: &mut Tui, step_idx: usize, choices: &SavedC
     Err(format!("failed to exec updated TUI: {err}"))
 }
 
-fn resolve_interactive_choices(cli: &Cli, rpc: Option<&HostRpc>) -> SavedChoices {
+fn fetch_remote_head(url: &str, branch: &str, no_sandbox: bool, jobs: Option<usize>) -> Option<String> {
+    let out = tool_or_nix_cmd(
+        "git",
+        "nixpkgs#git",
+        no_sandbox,
+        jobs,
+        &["ls-remote", url, &format!("refs/heads/{branch}")],
+    )
+    .output()
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let rev = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()?
+        .trim()
+        .to_string();
+    if rev.len() >= 7 { Some(rev) } else { None }
+}
+
+fn read_installed_civ3r_rev(state_dir: &Path) -> Option<String> {
+    let rev = fs::read_to_string(state_dir.join("civ3r-rev")).ok()?;
+    let rev = rev.trim().to_string();
+    if rev.is_empty() { None } else { Some(rev) }
+}
+
+fn write_installed_civ3r_rev(state_dir: &Path, rev: &str) {
+    let _ = fs::create_dir_all(state_dir);
+    let _ = fs::write(state_dir.join("civ3r-rev"), format!("{rev}\n"));
+}
+
+fn read_repo_head(repo_dir: &Path, no_sandbox: bool, jobs: Option<usize>) -> Option<String> {
+    let r = repo_dir.to_string_lossy().to_string();
+    let out = tool_or_nix_cmd("git", "nixpkgs#git", no_sandbox, jobs, &["-C", &r, "rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let rev = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if rev.len() >= 7 { Some(rev) } else { None }
+}
+
+fn resolve_interactive_choices(cli: &Cli, rpc: Option<&HostRpc>) -> (SavedChoices, Option<String>) {
     let saved = load_saved_choices(&cli.state_dir);
     let interactive = !cli.yes && !cli.reuse_saved && io::stdin().is_terminal();
+    let installed_rev = read_installed_civ3r_rev(&cli.state_dir);
 
     if cli.reuse_saved {
         if let Some(mut s) = saved {
             apply_cli_overrides(cli, &mut s);
-            return s;
+            return (s, installed_rev);
         }
+    }
+
+    if cli.update_only {
+        if let Some(mut s) = saved {
+            apply_cli_overrides(cli, &mut s);
+            let latest = if cli.dry_run {
+                None
+            } else {
+                fetch_remote_head(&cli.repo_url, &cli.branch, cli.no_sandbox, s.jobs)
+            };
+            if let (Some(inst), Some(lat)) = (&installed_rev, &latest) {
+                if inst == lat {
+                    println!("Civ3Renderer is already up to date ({}).", &inst[..7]);
+                    std::process::exit(0);
+                }
+            }
+            return (s, installed_rev);
+        }
+        eprintln!("No previous installation state found; running initial setup.");
     }
 
     if interactive {
         if let Some(ref prev) = saved {
+            let latest = if cli.dry_run {
+                None
+            } else {
+                fetch_remote_head(&cli.repo_url, &cli.branch, cli.no_sandbox, prev.jobs)
+            };
             println!();
-            println!("Previous installation settings found:");
-            println!("  {}", describe_choices(prev));
-            if prompt_yes_no("Install / update with the same settings as last time?", true) {
+            println!("Existing installation found:");
+            println!("  Settings:  {}", describe_choices(prev));
+            match (&installed_rev, &latest) {
+                (Some(inst), Some(lat)) if inst == lat => {
+                    println!("  Version:   {} (up to date)", &inst[..inst.len().min(7)]);
+                }
+                (Some(inst), Some(lat)) => {
+                    println!(
+                        "  Version:   {} -> {} (update available!)",
+                        &inst[..inst.len().min(7)],
+                        &lat[..lat.len().min(7)]
+                    );
+                }
+                (Some(inst), None) => {
+                    println!("  Version:   {}", &inst[..inst.len().min(7)]);
+                }
+                (None, Some(lat)) => {
+                    println!("  Latest:    {}", &lat[..lat.len().min(7)]);
+                }
+                (None, None) => {}
+            }
+
+            let action = prompt_choice(
+                "What would you like to do?",
+                &[
+                    ("Update", "Pull latest Civ3Renderer, rebuild incrementally, and reinstall"),
+                    ("Reinstall", "Rebuild and reinstall with the exact same settings"),
+                    ("Reconfigure", "Change target, paths, SSH settings, or shortcuts"),
+                ],
+                0,
+            );
+            if action == 0 || action == 1 {
+                if action == 0 {
+                    if let (Some(inst), Some(lat)) = (&installed_rev, &latest) {
+                        if inst == lat
+                            && !prompt_yes_no(
+                                "Already on the latest commit. Rebuild and reinstall anyway?",
+                                false,
+                            )
+                        {
+                            println!("Nothing to update.");
+                            std::process::exit(0);
+                        }
+                    }
+                }
                 let mut s = prev.clone();
                 apply_cli_overrides(cli, &mut s);
-                return s;
+                return (s, installed_rev);
             }
         }
     } else if cli.yes {
         if let Some(mut s) = saved {
             apply_cli_overrides(cli, &mut s);
-            return s;
+            return (s, installed_rev);
         }
     }
 
@@ -1210,7 +1322,7 @@ fn resolve_interactive_choices(cli: &Cli, rpc: Option<&HostRpc>) -> SavedChoices
     apply_cli_overrides(cli, &mut c);
 
     if !interactive {
-        return c;
+        return (c, installed_rev);
     }
 
     println!();
@@ -1440,7 +1552,7 @@ fn resolve_interactive_choices(cli: &Cli, rpc: Option<&HostRpc>) -> SavedChoices
         }
     }
 
-    c
+    (c, installed_rev)
 }
 
 fn apply_cli_overrides(cli: &Cli, c: &mut SavedChoices) {
@@ -1475,6 +1587,7 @@ fn parse_args() -> Result<Cli, String> {
         no_sandbox: false,
         skip_self_update: false,
         reuse_saved: false,
+        update_only: false,
         yes: false,
         no_tui: false,
         dry_run: false,
@@ -1548,6 +1661,7 @@ fn parse_args() -> Result<Cli, String> {
             "--no-sandbox" => cli.no_sandbox = true,
             "--skip-self-update" => cli.skip_self_update = true,
             "--reuse-saved" => cli.reuse_saved = true,
+            "--update" => cli.update_only = true,
             "--yes" | "-y" => cli.yes = true,
             "--no-tui" => cli.no_tui = true,
             "--dry-run" => cli.dry_run = true,
@@ -1572,7 +1686,7 @@ fn main() {
     };
 
     let rpc = HostRpc::from_cli(&cli);
-    let choices = resolve_interactive_choices(&cli, rpc.as_ref());
+    let (choices, prev_civ3r_rev) = resolve_interactive_choices(&cli, rpc.as_ref());
     if !cli.dry_run {
         save_choices(&cli.state_dir, &choices);
     }
@@ -2082,6 +2196,20 @@ fn main() {
     println!("  Target:   {} ({})", choices.target_os, choices.install_location);
     println!("  Artifact: {artifact_path} ({artifact_kind})");
     if !cli.dry_run {
+        let new_rev = read_repo_head(&cli.repo_dir, cli.no_sandbox, choices.jobs)
+            .or_else(|| fetch_remote_head(&cli.repo_url, &cli.branch, cli.no_sandbox, choices.jobs));
+        if let Some(ref nr) = new_rev {
+            write_installed_civ3r_rev(&cli.state_dir, nr);
+            match prev_civ3r_rev {
+                Some(ref pr) if pr != nr => println!(
+                    "  Updated:  {} -> {}",
+                    &pr[..pr.len().min(7)],
+                    &nr[..nr.len().min(7)]
+                ),
+                Some(ref pr) => println!("  Version:  {} (reinstalled)", &pr[..pr.len().min(7)]),
+                None => println!("  Version:  {}", &nr[..nr.len().min(7)]),
+            }
+        }
         println!("  Log:      {}", cli.log_file.display());
     }
 
