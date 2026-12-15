@@ -1,0 +1,9 @@
+[package]
+name = "civ3r-installer-tui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "civ3r-installer-tui"
+path = "src/main.rs"
