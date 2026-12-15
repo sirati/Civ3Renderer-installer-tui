@@ -47,9 +47,12 @@ trap exit_tui EXIT INT TERM
 
 render_tui() {
   [ "$TUI_ACTIVE" = 1 ] || return 0
-  local cols lines
-  cols=$(stty size 2>/dev/null | awk '{print $2}' || echo 84)
-  lines=$(stty size 2>/dev/null | awk '{print $1}' || echo 24)
+  local cols=84 lines=24
+  if read -r lines cols < <(stty size 2>/dev/null); then
+    :
+  else
+    lines=24; cols=84
+  fi
   [ -z "$cols" ] && cols=84
   [ -z "$lines" ] && lines=24
   (( cols < 64 )) && cols=64
@@ -175,8 +178,12 @@ cp -f "$out_path/bin/civ3r-installer-tui" "${TUI_BIN}.new"
 chmod 0755 "${TUI_BIN}.new"
 mv -f "${TUI_BIN}.new" "$TUI_BIN"
 
-rev=$(nix --extra-experimental-features 'nix-command flakes' --option sandbox false \
-  flake metadata --json "${TUI_FLAKE}/${TUI_BRANCH}" 2>/dev/null | sed -n 's/.*"revision"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)
+meta=$(nix --extra-experimental-features 'nix-command flakes' --option sandbox false \
+  flake metadata --json "${TUI_FLAKE}/${TUI_BRANCH}" 2>/dev/null || true)
+rev=""
+if [[ "$meta" =~ \"revision\"[[:space:]]*:[[:space:]]*\"([0-9a-f]+)\" ]]; then
+  rev="${BASH_REMATCH[1]}"
+fi
 [ -n "$rev" ] && printf '%s\n' "$rev" > "$STATE_DIR/tui-rev"
 
 STATUS[1]="done"
