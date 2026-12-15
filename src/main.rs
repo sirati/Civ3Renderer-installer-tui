@@ -2366,9 +2366,18 @@ fn parse_args() -> Result<Cli, String> {
         host_os: env::consts::OS.to_string(),
         backend: "podman".to_string(),
         container_name: "civ3r-nix-builder".to_string(),
-        work_volume: "civ3r-nix-work".to_string(),
-        nix_volume: "civ3r-nix-store".to_string(),
-        podman_was_running: true,
+        work_volume: env::var("CIV3R_WORK_VOLUME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "civ3r-nix-work".to_string()),
+        nix_volume: env::var("CIV3R_NIX_VOLUME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "civ3r-nix-store".to_string()),
+        podman_was_running: env::var("CIV3R_PODMAN_WAS_RUNNING")
+            .ok()
+            .map(|v| v == "1")
+            .unwrap_or(true),
         repo_url: DEFAULT_CIV3R_URL.to_string(),
         branch: "master".to_string(),
         tui_branch: "main".to_string(),
@@ -2377,7 +2386,9 @@ fn parse_args() -> Result<Cli, String> {
         tui_bin: PathBuf::from("/work/bin/civ3r-installer-tui"),
         host_rpc_dir: Some(PathBuf::from("/host-rpc")),
         log_file: PathBuf::from("/work/civ3r-installer.log"),
-        host_log_file: None,
+        host_log_file: env::var("CIV3R_HOST_LOG_FILE")
+            .ok()
+            .filter(|v| !v.is_empty()),
         saved_build_prog: None,
         has_admin: true,
         no_sandbox: false,
