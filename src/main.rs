@@ -1653,7 +1653,8 @@ fn main() {
              GAME_DIR={}\n\
              DESKTOP_SHORTCUT={}\n\
              START_MENU_SHORTCUT={}\n\
-             DELETE_ENV={}\n",
+             DELETE_ENV={}\n\
+             DRY_RUN={}\n",
             choices.install_location,
             choices.target_os,
             if choices.install_deb { 1 } else { 0 },
@@ -1661,6 +1662,7 @@ fn main() {
             if choices.desktop_shortcut { 1 } else { 0 },
             if choices.start_menu_shortcut { 1 } else { 0 },
             if delete_env { 1 } else { 0 },
+            if cli.dry_run { 1 } else { 0 },
         );
         if let Err(e) = fs::write(action_path, body) {
             eprintln!("Warning: could not write host actions to {}: {e}", action_path.display());
