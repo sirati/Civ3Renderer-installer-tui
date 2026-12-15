@@ -12,6 +12,20 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crossterm::cursor::{Hide, MoveToColumn, MoveUp, Show};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::style::{Color as CtColor, Print, ResetColor, SetForegroundColor};
+use crossterm::terminal::{
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Gauge, List, ListItem, Paragraph};
+
 const DEFAULT_CIV3R_URL: &str = "https://github.com/sirati/Civ3Renderer.git";
 const DEFAULT_TUI_URL: &str = "https://github.com/sirati/Civ3Renderer-installer-tui.git";
 const DEFAULT_TUI_FLAKE: &str = "github:sirati/Civ3Renderer-installer-tui";
@@ -62,6 +76,9 @@ struct Cli {
     host_os: String,
     backend: String,
     container_name: String,
+    work_volume: String,
+    nix_volume: String,
+    podman_was_running: bool,
     repo_url: String,
     branch: String,
     tui_branch: String,
@@ -70,6 +87,7 @@ struct Cli {
     tui_bin: PathBuf,
     host_rpc_dir: Option<PathBuf>,
     log_file: PathBuf,
+    host_log_file: Option<String>,
     saved_build_prog: Option<PathBuf>,
     has_admin: bool,
     no_sandbox: bool,
@@ -91,6 +109,23 @@ struct Cli {
     opt_desktop_shortcut: Option<bool>,
     opt_start_menu_shortcut: Option<bool>,
     opt_install_deb: Option<bool>,
+}
+
+impl Cli {
+    fn display_log_path(&self) -> String {
+        self.host_log_file
+            .clone()
+            .unwrap_or_else(|| self.log_file.display().to_string())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct MacosToolPlan {
+    has_xcode_clt: bool,
+    has_rust: bool,
+    has_nix: bool,
+    install_xcode_clt: bool,
+    install_rust: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -116,6 +151,10 @@ impl HostRpc {
     }
 
     fn exec(&self, script: &str) -> Result<(i32, String), String> {
+        self.exec_with_timeout(script, Duration::from_secs(600))
+    }
+
+    fn exec_with_timeout(&self, script: &str, timeout: Duration) -> Result<(i32, String), String> {
         let id = RPC_SEQ.fetch_add(1, Ordering::SeqCst);
         let ext = if self.host_os == "windows" { "ps1" } else { "sh" };
         let req_script = self.dir.join(format!("req-{id}.{ext}"));
@@ -128,7 +167,7 @@ impl HostRpc {
         fs::write(&req_ready, format!("{id}\n"))
             .map_err(|e| format!("host rpc signal failed: {e}"))?;
 
-        let deadline = Instant::now() + Duration::from_secs(600);
+        let deadline = Instant::now() + timeout;
         while !res_done.exists() {
             if Instant::now() > deadline {
                 return Err("host rpc timed out waiting for host command".to_string());
@@ -152,63 +191,358 @@ impl HostRpc {
         Ok((rc, output))
     }
 
-    fn request_delete_env(&self) {
-        let _ = fs::write(self.dir.join("delete-env"), "1\n");
+    /// Writes a self-contained host script into `/host-rpc/post-exit.{sh,ps1}`
+    /// that the bootstrapper executes headlessly AFTER the container TUI exits
+    /// (so stopping/removing the container or Podman VM never kills the TUI mid-RPC).
+    fn write_post_exit_script(&self, cli: &Cli, delete_env: bool) {
+        let stop_podman_vm = cli.backend == "podman"
+            && !cli.podman_was_running
+            && matches!(cli.host_os.as_str(), "macos" | "windows");
+
+        if self.host_os == "windows" {
+            let esc = |s: &str| s.replace('\'', "''");
+            let ctr = esc(&cli.backend);
+            let cn = esc(&cli.container_name);
+            let wv = esc(&cli.work_volume);
+            let nv = esc(&cli.nix_volume);
+            let mut body = String::from("$ErrorActionPreference = 'Continue'\n");
+            if delete_env {
+                body.push_str(&format!(
+                    "Write-Host '  [..] Removing build container and volumes...' -ForegroundColor Cyan\n\
+                     & '{ctr}' rm -f '{cn}' 2>$null | Out-Null\n\
+                     & '{ctr}' volume rm '{wv}' '{nv}' 2>$null | Out-Null\n\
+                     Write-Host '  [OK] Removed build container and volumes' -ForegroundColor Green\n"
+                ));
+            } else {
+                body.push_str(&format!(
+                    "Write-Host '  [..] Shutting down build container...' -ForegroundColor Cyan\n\
+                     & '{ctr}' stop -t 5 '{cn}' 2>$null | Out-Null\n\
+                     Write-Host '  [OK] Build container stopped' -ForegroundColor Green\n"
+                ));
+            }
+            if stop_podman_vm {
+                body.push_str(
+                    "Write-Host '  [..] Stopping Podman VM (was not running before install)...' -ForegroundColor Cyan\n\
+                     & podman machine stop 2>$null | Out-Null\n\
+                     Write-Host '  [OK] Podman VM stopped' -ForegroundColor Green\n"
+                );
+            }
+            let _ = fs::write(self.dir.join("post-exit.ps1"), body);
+        } else {
+            let esc = |s: &str| s.replace('\'', "'\\''");
+            let ctr = esc(&cli.backend);
+            let cn = esc(&cli.container_name);
+            let wv = esc(&cli.work_volume);
+            let nv = esc(&cli.nix_volume);
+            let mut body = String::from("#!/usr/bin/env bash\nset +e\n");
+            if delete_env {
+                body.push_str(&format!(
+                    "printf '  \\033[36m[..]\\033[0m Removing build container and volumes...\\n'\n\
+                     '{ctr}' rm -f '{cn}' >/dev/null 2>&1 || true\n\
+                     '{ctr}' volume rm '{wv}' '{nv}' >/dev/null 2>&1 || true\n\
+                     printf '  \\033[32m[OK]\\033[0m Removed build container and volumes\\n'\n"
+                ));
+            } else {
+                body.push_str(&format!(
+                    "printf '  \\033[36m[..]\\033[0m Shutting down build container...\\n'\n\
+                     '{ctr}' stop -t 5 '{cn}' >/dev/null 2>&1 || true\n\
+                     printf '  \\033[32m[OK]\\033[0m Build container stopped\\n'\n"
+                ));
+            }
+            if stop_podman_vm {
+                body.push_str(
+                    "printf '  \\033[36m[..]\\033[0m Stopping Podman VM (was not running before install)...\\n'\n\
+                     podman machine stop >/dev/null 2>&1 || true\n\
+                     printf '  \\033[32m[OK]\\033[0m Podman VM stopped\\n'\n"
+                );
+            }
+            let _ = fs::write(self.dir.join("post-exit.sh"), body);
+        }
+    }
+
+    fn probe_macos_tools(&self) -> (bool, bool, bool) {
+        let script = r#"
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+xcode=0
+rust=0
+nix=0
+if xcode-select -p >/dev/null 2>&1 && command -v codesign >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
+  xcode=1
+fi
+if command -v cargo >/dev/null 2>&1 || [ -x "$HOME/.cargo/bin/cargo" ]; then
+  rust=1
+fi
+if command -v nix >/dev/null 2>&1 || [ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then
+  nix=1
+fi
+printf 'XCODE=%d\nRUST=%d\nNIX=%d\n' "$xcode" "$rust" "$nix"
+"#;
+        match self.exec(script) {
+            Ok((0, out)) => parse_macos_probe(&out),
+            _ => (false, false, false),
+        }
+    }
+
+    fn install_macos_tools(&self, install_xcode: bool, install_rust: bool) -> Result<String, String> {
+        let script = format!(
+            r#"set -euo pipefail
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+if [ '{ix}' = '1' ]; then
+  if ! xcode-select -p >/dev/null 2>&1 || ! command -v cc >/dev/null 2>&1; then
+    echo "Triggering Apple Xcode Command Line Tools installer..."
+    xcode-select --install >/dev/null 2>&1 || true
+    echo "Waiting for Xcode Command Line Tools installation to complete (confirm the macOS dialog if shown)..."
+    waited=0
+    while ! xcode-select -p >/dev/null 2>&1 || ! command -v cc >/dev/null 2>&1; do
+      sleep 3
+      waited=$((waited + 3))
+      if [ "$waited" -ge 1800 ]; then
+        echo "Timed out waiting for Xcode Command Line Tools." >&2
+        exit 1
+      fi
+    done
+    echo "Xcode Command Line Tools ready: $(xcode-select -p)"
+  fi
+fi
+if [ '{ir}' = '1' ]; then
+  if ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+    echo "Installing Rust (rustup) into $HOME/.cargo..."
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
+    echo "Rust toolchain ready: $("$HOME/.cargo/bin/rustc" --version)"
+  fi
+fi
+"#,
+            ix = if install_xcode { 1 } else { 0 },
+            ir = if install_rust { 1 } else { 0 },
+        );
+        let (rc, out) = self.exec_with_timeout(&script, Duration::from_secs(2100))?;
+        if rc != 0 {
+            return Err(format!("macOS tool installation failed (rc={rc}):\n{out}"));
+        }
+        Ok(out)
+    }
+
+    fn build_local_macos(
+        &self,
+        ctr: &str,
+        container_name: &str,
+        container_repo: &str,
+        container_dlls_dir: &str,
+        jobs: Option<usize>,
+        game_dir: &str,
+    ) -> Result<String, String> {
+        let esc = |s: &str| s.replace('\'', "'\\''");
+        let jobs_env = jobs
+            .map(|j| format!("export CARGO_BUILD_JOBS='{j}'\n"))
+            .unwrap_or_default();
+        let script = format!(
+            r#"set -euo pipefail
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+{jobs_env}CTR='{ctr}'
+CN='{cn}'
+CREPO='{crepo}'
+CDLLS='{cdlls}'
+GAME_DIR='{gdir}'
+BUILD_ROOT="$HOME/.cache/civ3r-macos-build"
+REPO_DIR="$BUILD_ROOT/Civ3Renderer"
+DLLS_DIR="$BUILD_ROOT/macos-dlls"
+OUT_DIR="${{CIV3R_HOST_OUT_DIR:-$PWD/dist/macos}}"
+
+mkdir -p "$BUILD_ROOT" "$DLLS_DIR" "$OUT_DIR"
+find "$REPO_DIR" -depth -delete 2>/dev/null || true
+find "$DLLS_DIR" -depth -delete 2>/dev/null || true
+mkdir -p "$REPO_DIR" "$DLLS_DIR"
+
+echo "==> Copying Civ3Renderer source and companion DLLs from container..."
+"$CTR" cp "${{CN}}:${{CREPO}}/." "$REPO_DIR/"
+"$CTR" cp "${{CN}}:${{CDLLS}}/." "$DLLS_DIR/"
+
+export CIV3R_BRIDGE="$DLLS_DIR/bin/IFC23.dll"
+export CIV3R_SOUND_DLL="$DLLS_DIR/bin/sound.dll"
+export CIV3R_STEAM_API_DLL="$DLLS_DIR/bin/steam_api.dll"
+export CIV3R_NATIVE_DLL="$DLLS_DIR/native/i386-windows/civ3r_native.dll"
+[ -d "$DLLS_DIR/directplay" ] && export CIV3R_DIRECTPLAY_DIR="$DLLS_DIR/directplay"
+[ -f "$DLLS_DIR/civ3_shaders.spv" ] && export CIV3_PRECOMPILED_SPV="$DLLS_DIR/civ3_shaders.spv"
+export CARGO_TARGET_DIR="$BUILD_ROOT/target"
+
+cd "$REPO_DIR"
+echo "==> Building native macOS Metal renderer & launcher..."
+if [ -x "$HOME/.cargo/bin/cargo" ] || command -v cargo >/dev/null 2>&1; then
+  bash ./tools/build-variant macos "$OUT_DIR"
+elif [ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] || command -v nix >/dev/null 2>&1; then
+  [ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+  nix --extra-experimental-features 'nix-command flakes' run .#build-macos -- "$OUT_DIR"
+else
+  echo "Neither cargo nor nix found on macOS host." >&2
+  exit 1
+fi
+
+echo "==> Ad-hoc code signing macOS binaries..."
+for f in "$OUT_DIR/bin/civ3-play-macos" "$OUT_DIR/bin/civ3-app-macos" "$OUT_DIR/native/aarch64-unix/civ3r_native.so" "$OUT_DIR/native/x86_64-unix/civ3r_native.so"; do
+  [ -f "$f" ] && /usr/bin/codesign --force -s - "$f"
+done
+
+echo "Built and signed macOS bundle at: $OUT_DIR"
+if [ -n "$GAME_DIR" ]; then
+  echo "Launch with: $OUT_DIR/bin/civ3-play-macos --in-process --game \"$GAME_DIR\""
+fi
+"#,
+            jobs_env = jobs_env,
+            ctr = esc(ctr),
+            cn = esc(container_name),
+            crepo = esc(container_repo),
+            cdlls = esc(container_dlls_dir),
+            gdir = esc(game_dir),
+        );
+        let (rc, out) = self.exec_with_timeout(&script, Duration::from_secs(3600))?;
+        if rc != 0 {
+            return Err(format!("Native macOS build failed (rc={rc}):\n{out}"));
+        }
+        Ok(out)
     }
 
     fn detect_civ3_installations(&self) -> Vec<String> {
         let script = if self.host_os == "windows" {
             r#"
-$candidates = @(
-    "C:\Program Files (x86)\Steam\steamapps\common\Sid Meier's Civilization III Complete",
-    "C:\Program Files\Steam\steamapps\common\Sid Meier's Civilization III Complete",
-    "D:\SteamLibrary\steamapps\common\Sid Meier's Civilization III Complete",
-    "E:\SteamLibrary\steamapps\common\Sid Meier's Civilization III Complete",
+$candidates = [System.Collections.Generic.List[string]]::new()
+$steamRoots = [System.Collections.Generic.List[string]]::new()
+foreach ($regPath in @("HKCU:\Software\Valve\Steam", "HKLM:\SOFTWARE\WOW6432Node\Valve\Steam", "HKLM:\SOFTWARE\Valve\Steam")) {
+    try {
+        $p = (Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue)
+        foreach ($prop in @("SteamPath", "InstallPath")) {
+            if ($p -and $p.$prop) {
+                $steamRoots.Add(($p.$prop -replace '/', '\'))
+            }
+        }
+    } catch {}
+}
+foreach ($d in @("C:\Program Files (x86)\Steam", "C:\Program Files\Steam")) {
+    $steamRoots.Add($d)
+}
+$libRoots = [System.Collections.Generic.List[string]]::new()
+foreach ($sr in $steamRoots) {
+    if ($sr -and (Test-Path -LiteralPath $sr)) {
+        $libRoots.Add($sr)
+        $vdf = Join-Path $sr "steamapps\libraryfolders.vdf"
+        if (Test-Path -LiteralPath $vdf) {
+            try {
+                foreach ($line in Get-Content -LiteralPath $vdf -ErrorAction SilentlyContinue) {
+                    if ($line -match '"path"\s+"([^"]+)"') {
+                        $libRoots.Add(($Matches[1] -replace '\\\\', '\'))
+                    }
+                }
+            } catch {}
+        }
+    }
+}
+foreach ($lr in $libRoots) {
+    $candidates.Add((Join-Path $lr "steamapps\common\Sid Meier's Civilization III Complete"))
+}
+foreach ($d in @(
     "C:\GOG Games\Civilization III Complete",
     "C:\Program Files (x86)\GOG Galaxy\Games\Civilization III Complete",
     "C:\Games\Civilization III Complete",
-    "D:\Games\Civilization III Complete"
-)
-try {
-    $steamReg = (Get-ItemProperty -Path "HKCU:\Software\Valve\Steam" -ErrorAction SilentlyContinue).SteamPath
-    if ($steamReg) {
-        $candidates += (Join-Path ($steamReg -replace '/', '\') "steamapps\common\Sid Meier's Civilization III Complete")
-    }
-} catch {}
+    "D:\Games\Civilization III Complete",
+    "E:\Games\Civilization III Complete",
+    "D:\SteamLibrary\steamapps\common\Sid Meier's Civilization III Complete",
+    "E:\SteamLibrary\steamapps\common\Sid Meier's Civilization III Complete"
+)) {
+    $candidates.Add($d)
+}
 $seen = @{}
 foreach ($c in $candidates) {
-    if ($c -and (-not $seen.ContainsKey($c))) {
-        $seen[$c] = $true
-        if ((Test-Path -LiteralPath (Join-Path $c "Conquests\Civ3Conquests.exe")) -or
-            (Test-Path -LiteralPath (Join-Path $c "Civ3Conquests.exe"))) {
-            Write-Output $c
-        }
+    if (-not $c) { continue }
+    $key = $c.TrimEnd('\').ToLowerInvariant()
+    if ($seen.ContainsKey($key)) { continue }
+    $seen[$key] = $true
+    if ((Test-Path -LiteralPath (Join-Path $c "Conquests\Civ3Conquests.exe")) -or
+        (Test-Path -LiteralPath (Join-Path $c "Civ3Conquests.exe"))) {
+        Write-Output $c
     }
 }
 "#
         } else if self.host_os == "macos" {
             r#"
+check_dir() {
+  local d="$1"
+  [ -n "$d" ] && [ -d "$d" ] || return 0
+  if [ -f "$d/Conquests/Civ3Conquests.exe" ] || [ -f "$d/Civ3Conquests.exe" ]; then
+    local canon
+    canon=$(cd "$d" 2>/dev/null && pwd -P || printf '%s' "$d")
+    case ":$SEEN:" in
+      *":$canon:"*) ;;
+      *) SEEN="${SEEN}:${canon}"; printf '%s\n' "$canon" ;;
+    esac
+  fi
+}
+SEEN=""
+# Existing Civ3Renderer macOS installs / extracted game data
+check_dir "$HOME/Library/Application Support/civ3r/game-transfer/extracted/Civilization III Complete"
+check_dir "$HOME/Library/Application Support/civ3r/game/Civilization III Complete"
+# Steam (primary + all libraries from libraryfolders.vdf)
+for sroot in \
+  "$HOME/Library/Application Support/Steam" \
+  "$HOME/.steam/steam" \
+  "$HOME/.local/share/Steam"
+do
+  [ -d "$sroot" ] || continue
+  check_dir "$sroot/steamapps/common/Sid Meier's Civilization III Complete"
+  vdf="$sroot/steamapps/libraryfolders.vdf"
+  if [ -f "$vdf" ]; then
+    while IFS= read -r lib; do
+      [ -n "$lib" ] && check_dir "$lib/steamapps/common/Sid Meier's Civilization III Complete"
+    done < <(sed -nE 's/.*"path"[[:space:]]+"([^"]+)".*/\1/p' "$vdf" 2>/dev/null || true)
+  fi
+done
+# Common manual / GOG / bottle locations
 for d in \
   "$HOME/Games/Civilization III Complete" \
-  "$HOME/Library/Application Support/Steam/steamapps/common/Sid Meier's Civilization III Complete" \
-  "/Applications/Civilization III Complete"
+  "$HOME/GOG Games/Civilization III Complete" \
+  "/Applications/Civilization III Complete" \
+  "$HOME/Applications/Civilization III Complete"
 do
-  if [ -f "$d/Conquests/Civ3Conquests.exe" ] || [ -f "$d/Civ3Conquests.exe" ]; then
-    printf '%s\n' "$d"
-  fi
+  check_dir "$d"
 done
 "#
         } else {
             r#"
+check_dir() {
+  local d="$1"
+  [ -n "$d" ] && [ -d "$d" ] || return 0
+  if [ -f "$d/Conquests/Civ3Conquests.exe" ] || [ -f "$d/Civ3Conquests.exe" ]; then
+    local canon
+    canon=$(cd "$d" 2>/dev/null && pwd -P || printf '%s' "$d")
+    case ":$SEEN:" in
+      *":$canon:"*) ;;
+      *) SEEN="${SEEN}:${canon}"; printf '%s\n' "$canon" ;;
+    esac
+  fi
+}
+SEEN=""
+# Steam (native, Flatpak, Snap) + all library folders from libraryfolders.vdf
+for sroot in \
+  "$HOME/.local/share/Steam" \
+  "$HOME/.steam/steam" \
+  "$HOME/.steam/root" \
+  "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam" \
+  "$HOME/snap/steam/common/.local/share/Steam"
+do
+  [ -d "$sroot" ] || continue
+  check_dir "$sroot/steamapps/common/Sid Meier's Civilization III Complete"
+  vdf="$sroot/steamapps/libraryfolders.vdf"
+  if [ -f "$vdf" ]; then
+    while IFS= read -r lib; do
+      [ -n "$lib" ] && check_dir "$lib/steamapps/common/Sid Meier's Civilization III Complete"
+    done < <(sed -nE 's/.*"path"[[:space:]]+"([^"]+)".*/\1/p' "$vdf" 2>/dev/null || true)
+  fi
+done
+# Existing Civ3Renderer runtime or common GOG / Games folders
 for d in \
-  "$HOME/.local/share/Steam/steamapps/common/Sid Meier's Civilization III Complete" \
-  "$HOME/.steam/steam/steamapps/common/Sid Meier's Civilization III Complete" \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/civ3r/game/Civilization III Complete" \
   "$HOME/Games/Civilization III Complete" \
   "$HOME/GOG Games/Civilization III Complete"
 do
-  if [ -f "$d/Conquests/Civ3Conquests.exe" ] || [ -f "$d/Civ3Conquests.exe" ]; then
-    printf '%s\n' "$d"
-  fi
+  check_dir "$d"
 done
 "#
         };
@@ -396,7 +730,7 @@ struct Step {
 
 struct Tui {
     use_tui: bool,
-    active: bool,
+    terminal: Option<Terminal<CrosstermBackend<io::Stdout>>>,
     start: Instant,
     last_render: Instant,
     spinner_idx: usize,
@@ -406,7 +740,7 @@ struct Tui {
     sub_percent: i32,
     sub_detail: String,
     logs: VecDeque<String>,
-    log_path: PathBuf,
+    display_log_path: String,
     log_writer: Option<File>,
     dry_run: bool,
 }
@@ -423,7 +757,8 @@ impl Tui {
             }
             OpenOptions::new()
                 .create(true)
-                .append(true)
+                .truncate(true)
+                .write(true)
                 .open(&cli.log_file)
                 .ok()
         };
@@ -439,7 +774,7 @@ impl Tui {
             .collect();
         Self {
             use_tui,
-            active: false,
+            terminal: None,
             start: Instant::now(),
             last_render: Instant::now() - Duration::from_secs(1),
             spinner_idx: 0,
@@ -449,30 +784,39 @@ impl Tui {
             sub_percent: -1,
             sub_detail: String::new(),
             logs: VecDeque::with_capacity(200),
-            log_path: cli.log_file.clone(),
+            display_log_path: cli.display_log_path(),
             log_writer,
             dry_run: cli.dry_run,
         }
     }
 
     fn enter(&mut self) {
-        if !self.use_tui || self.active {
+        if !self.use_tui || self.terminal.is_some() {
             return;
         }
-        let mut out = io::stdout();
-        let _ = write!(out, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
-        let _ = out.flush();
-        self.active = true;
+        let mut stdout = io::stdout();
+        if execute!(stdout, EnterAlternateScreen, Hide).is_err() {
+            self.use_tui = false;
+            return;
+        }
+        let backend = CrosstermBackend::new(stdout);
+        match Terminal::new(backend) {
+            Ok(mut term) => {
+                let _ = term.clear();
+                self.terminal = Some(term);
+            }
+            Err(_) => {
+                let _ = execute!(io::stdout(), Show, LeaveAlternateScreen);
+                self.use_tui = false;
+            }
+        }
     }
 
     fn exit(&mut self) {
-        if !self.active {
-            return;
+        if let Some(mut term) = self.terminal.take() {
+            let _ = term.show_cursor();
+            let _ = execute!(term.backend_mut(), Show, LeaveAlternateScreen);
         }
-        let mut out = io::stdout();
-        let _ = write!(out, "\x1b[0m\x1b[?25h\x1b[?1049l");
-        let _ = out.flush();
-        self.active = false;
     }
 
     fn log(&mut self, raw: &str) {
@@ -480,12 +824,16 @@ impl Tui {
         if let Some(ref mut f) = self.log_writer {
             let _ = writeln!(f, "{clean}");
         }
+        let display = simplify_nix_hashes(&clean);
+        if display.is_empty() {
+            return;
+        }
         if self.logs.len() >= 200 {
             self.logs.pop_front();
         }
-        self.logs.push_back(clean.clone());
+        self.logs.push_back(display.clone());
         if !self.use_tui {
-            println!("    {clean}");
+            println!("    {display}");
         }
     }
 
@@ -567,7 +915,7 @@ impl Tui {
     }
 
     fn render(&mut self, force: bool) {
-        if !self.use_tui || !self.active {
+        if !self.use_tui || self.terminal.is_none() {
             return;
         }
         let now = Instant::now();
@@ -575,31 +923,10 @@ impl Tui {
             return;
         }
         self.last_render = now;
-        const SPINNER: [&str; 4] = ["|", "/", "-", "\\"];
+        const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         self.spinner_idx = (self.spinner_idx + 1) % SPINNER.len();
 
-        let (cols, rows) = term_size();
-        let w = cols.max(64);
-        let h = rows.max(20);
-        let inner = w - 4;
-        let top = format!("+{}+", "=".repeat(w - 2));
-        let sep = format!("+{}+", "-".repeat(w - 2));
-
-        let elapsed = format!("Elapsed: {}", fmt_dur(self.start.elapsed()));
-        let mut buf = String::with_capacity(w * h);
-        buf.push_str("\x1b[H");
-        buf.push_str(&format!("\x1b[36m{top}\x1b[0m\r\n"));
-
-        let title_max = inner.saturating_sub(elapsed.len() + 1).max(10);
-        let title_fit = fit_pad(&self.title, title_max);
-        let gap = inner.saturating_sub(title_fit.chars().count() + elapsed.len());
-        buf.push_str(&format!(
-            "\x1b[1;37m| {title_fit}{}{elapsed} |\x1b[0m\r\n",
-            " ".repeat(gap)
-        ));
-        buf.push_str(&format!("\x1b[36m{top}\x1b[0m\r\n"));
-
-        let pct = self.overall_percent();
+        let pct = self.overall_percent().clamp(0, 100) as u16;
         let active_step = self
             .steps
             .iter()
@@ -612,101 +939,201 @@ impl Tui {
                     .filter(|s| matches!(s.state, StepState::Done | StepState::Skipped))
                     .count()
             });
-        let bar_w = inner.saturating_sub(30).clamp(16, 40);
-        let overall = format!(
-            "Overall: {} {:3}%   Step {}/{}",
-            fmt_bar(pct, bar_w),
-            pct,
-            active_step,
-            self.steps.len()
-        );
-        buf.push_str(&format!(
-            "\x1b[33m| {} |\x1b[0m\r\n",
-            fit_pad(&overall, inner)
-        ));
-        buf.push_str(&format!("\x1b[36m{sep}\x1b[0m\r\n"));
+        let total_steps = self.steps.len();
+        let elapsed = format!("Elapsed {}", fmt_dur(self.start.elapsed()));
+        let spin = SPINNER[self.spinner_idx];
 
-        for (i, s) in self.steps.iter().enumerate() {
-            let (badge, color, tstr) = match s.state {
-                StepState::Pending => ("[  ]".to_string(), "90", String::new()),
-                StepState::Done => (
-                    "[OK]".to_string(),
-                    "32",
-                    s.elapsed.map(fmt_dur).unwrap_or_default(),
-                ),
-                StepState::Skipped => ("[--]".to_string(), "33", "skipped".to_string()),
-                StepState::Running => (
-                    format!("[{}>]", SPINNER[self.spinner_idx]),
-                    "36",
-                    s.started.map(|st| fmt_dur(st.elapsed())).unwrap_or_default(),
-                ),
-                StepState::Failed => (
-                    "[!!]".to_string(),
-                    "31",
-                    s.elapsed.map(fmt_dur).unwrap_or_default(),
-                ),
-            };
-            let mut label = format!("{badge} {}. {}", i + 1, s.name);
-            if !s.note.is_empty() {
-                label.push_str(&format!(" ({})", s.note));
-            }
-            let max_lbl = inner.saturating_sub(tstr.len() + 1).max(10);
-            let lbl_fit = fit_pad(&label, max_lbl);
-            let gap = inner.saturating_sub(lbl_fit.chars().count() + tstr.len());
-            buf.push_str(&format!(
-                "\x1b[{color}m| {lbl_fit}{}{tstr} |\x1b[0m\r\n",
-                " ".repeat(gap)
-            ));
+        let title = self.title.clone();
+        let activity = self.activity.clone();
+        let sub_percent = self.sub_percent;
+        let sub_detail = self.sub_detail.clone();
+        let dry_run = self.dry_run;
+        let log_path_display = self.display_log_path.clone();
+
+        let step_rows: Vec<(String, Style, String)> = self
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let (badge, style, tstr) = match s.state {
+                    StepState::Pending => (" · ".to_string(), Style::default().fg(Color::DarkGray), String::new()),
+                    StepState::Done => (
+                        " ✓ ".to_string(),
+                        Style::default().fg(Color::Green),
+                        s.elapsed.map(fmt_dur).unwrap_or_default(),
+                    ),
+                    StepState::Skipped => (
+                        " - ".to_string(),
+                        Style::default().fg(Color::Yellow),
+                        "skipped".to_string(),
+                    ),
+                    StepState::Running => (
+                        format!(" {spin} "),
+                        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                        s.started.map(|st| fmt_dur(st.elapsed())).unwrap_or_default(),
+                    ),
+                    StepState::Failed => (
+                        " ✗ ".to_string(),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        s.elapsed.map(fmt_dur).unwrap_or_default(),
+                    ),
+                };
+                let mut label = format!("{badge}{}. {}", i + 1, s.name);
+                if !s.note.is_empty() {
+                    label.push_str(&format!(" ({})", s.note));
+                }
+                (label, style, tstr)
+            })
+            .collect();
+
+        let logs_snapshot: Vec<String> = self.logs.iter().cloned().collect();
+        let steps_height = (step_rows.len() as u16 + 2).min(12);
+
+        if let Some(term) = self.terminal.as_mut() {
+            let _ = term.draw(|frame| {
+                let area = frame.area();
+                let chunks = Layout::vertical([
+                    Constraint::Length(3),            // Header
+                    Constraint::Length(3),            // Overall progress gauge
+                    Constraint::Length(steps_height), // Step checklist
+                    Constraint::Length(4),            // Activity + subtask progress
+                    Constraint::Min(4),               // Scrolling log output
+                ])
+                .split(area);
+
+                // 1. Header
+                let header_block = Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::Cyan));
+                let header_inner = header_block.inner(chunks[0]);
+                frame.render_widget(header_block, chunks[0]);
+                let header_cols = Layout::horizontal([
+                    Constraint::Min(10),
+                    Constraint::Length(elapsed.len() as u16 + 1),
+                ])
+                .split(header_inner);
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        format!(" {title}"),
+                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                    ))),
+                    header_cols[0],
+                );
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        elapsed,
+                        Style::default().fg(Color::DarkGray),
+                    ))),
+                    header_cols[1],
+                );
+
+                // 2. Overall Gauge
+                let overall_gauge = Gauge::default()
+                    .block(
+                        Block::bordered()
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(Color::DarkGray))
+                            .title(format!(" Overall (Step {active_step}/{total_steps}) ")),
+                    )
+                    .gauge_style(Style::default().fg(Color::Cyan).bg(Color::DarkGray))
+                    .percent(pct)
+                    .label(format!("{pct}%"));
+                frame.render_widget(overall_gauge, chunks[1]);
+
+                // 3. Steps List
+                let steps_block = Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::DarkGray))
+                    .title(" Steps ");
+                let list_inner_w = steps_block.inner(chunks[2]).width as usize;
+                let items: Vec<ListItem> = step_rows
+                    .iter()
+                    .map(|(label, style, tstr)| {
+                        let pad = list_inner_w.saturating_sub(label.chars().count() + tstr.len() + 1);
+                        let line = if tstr.is_empty() {
+                            Line::from(Span::styled(label.clone(), *style))
+                        } else {
+                            Line::from(vec![
+                                Span::styled(label.clone(), *style),
+                                Span::raw(" ".repeat(pad)),
+                                Span::styled(tstr.clone(), Style::default().fg(Color::DarkGray)),
+                            ])
+                        };
+                        ListItem::new(line)
+                    })
+                    .collect();
+                frame.render_widget(List::new(items).block(steps_block), chunks[2]);
+
+                // 4. Activity & Subtask Progress
+                let act_block = Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::DarkGray))
+                    .title(" Current Task ");
+                let act_inner = act_block.inner(chunks[3]);
+                frame.render_widget(act_block, chunks[3]);
+                let act_rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(act_inner);
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        format!(" {activity}"),
+                        Style::default().fg(Color::White),
+                    ))),
+                    act_rows[0],
+                );
+                if sub_percent >= 0 {
+                    let sp = sub_percent.clamp(0, 100) as u16;
+                    let slabel = if sub_detail.is_empty() {
+                        format!("{sp}%")
+                    } else {
+                        format!("{sp}%  {sub_detail}")
+                    };
+                    let sub_gauge = Gauge::default()
+                        .gauge_style(Style::default().fg(Color::Green).bg(Color::DarkGray))
+                        .percent(sp)
+                        .label(slabel);
+                    frame.render_widget(sub_gauge, act_rows[1]);
+                } else {
+                    let detail_txt = if sub_detail.is_empty() {
+                        format!(" {spin} Working...")
+                    } else {
+                        format!(" {spin} {sub_detail}")
+                    };
+                    frame.render_widget(
+                        Paragraph::new(Line::from(Span::styled(
+                            detail_txt,
+                            Style::default().fg(Color::DarkGray),
+                        ))),
+                        act_rows[1],
+                    );
+                }
+
+                // 5. Scrolling Live Output
+                let log_title = if dry_run {
+                    " Output (dry run) ".to_string()
+                } else {
+                    format!(" Output (log: {log_path_display}) ")
+                };
+                let log_block = Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::DarkGray))
+                    .title(log_title);
+                let visible_rows = log_block.inner(chunks[4]).height as usize;
+                let start = logs_snapshot.len().saturating_sub(visible_rows);
+                let log_items: Vec<ListItem> = logs_snapshot[start..]
+                    .iter()
+                    .map(|l| {
+                        let style = if l.starts_with("ERROR:") || l.contains("error:") {
+                            Style::default().fg(Color::Red)
+                        } else if l.starts_with("warning:") {
+                            Style::default().fg(Color::Yellow)
+                        } else {
+                            Style::default().fg(Color::Gray)
+                        };
+                        ListItem::new(Line::from(Span::styled(format!(" {l}"), style)))
+                    })
+                    .collect();
+                frame.render_widget(List::new(log_items).block(log_block), chunks[4]);
+            });
         }
-
-        buf.push_str(&format!("\x1b[36m{sep}\x1b[0m\r\n"));
-        buf.push_str(&format!(
-            "\x1b[37m| {} |\x1b[0m\r\n",
-            fit_pad(&format!("Activity: {}", self.activity), inner)
-        ));
-        if self.sub_percent >= 0 {
-            let sbar = fmt_bar(self.sub_percent, 28);
-            let line = format!(
-                "Progress: {sbar} {:3}%  {}",
-                self.sub_percent, self.sub_detail
-            );
-            buf.push_str(&format!("\x1b[32m| {} |\x1b[0m\r\n", fit_pad(&line, inner)));
-        } else {
-            let line = if self.sub_detail.is_empty() {
-                "Working..."
-            } else {
-                &self.sub_detail
-            };
-            buf.push_str(&format!("\x1b[90m| {} |\x1b[0m\r\n", fit_pad(line, inner)));
-        }
-        buf.push_str(&format!("\x1b[36m{sep}\x1b[0m\r\n"));
-
-        let lhead = if self.dry_run {
-            "Live output (dry run)".to_string()
-        } else {
-            format!("Live output (log: {})", self.log_path.display())
-        };
-        buf.push_str(&format!(
-            "\x1b[36m| {} |\x1b[0m\r\n",
-            fit_pad(&lhead, inner)
-        ));
-
-        let header_rows = 10 + self.steps.len();
-        let log_rows = h.saturating_sub(header_rows + 1).max(2);
-        let start = self.logs.len().saturating_sub(log_rows);
-        for r in 0..log_rows {
-            if let Some(line) = self.logs.get(start + r) {
-                let txt = format!("> {line}");
-                buf.push_str(&format!("\x1b[37m| {} |\x1b[0m\r\n", fit_pad(&txt, inner)));
-            } else {
-                buf.push_str(&format!("| {} |\r\n", " ".repeat(inner)));
-            }
-        }
-        buf.push_str(&format!("\x1b[36m{top}\x1b[0m"));
-
-        let mut out = io::stdout();
-        let _ = out.write_all(buf.as_bytes());
-        let _ = out.flush();
     }
 }
 
@@ -716,28 +1143,23 @@ impl Drop for Tui {
     }
 }
 
-fn term_size() -> (usize, usize) {
-    if let (Ok(c), Ok(r)) = (env::var("COLUMNS"), env::var("LINES")) {
-        if let (Ok(cw), Ok(rh)) = (c.parse::<usize>(), r.parse::<usize>()) {
-            if cw >= 40 && rh >= 12 {
-                return (cw, rh);
-            }
+/// Replaces `/nix/store/<32-char-hash>-<name>` paths in displayed log lines with
+/// just `<name>` so users see readable package names instead of Nix store hashes.
+fn simplify_nix_hashes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find("/nix/store/") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + "/nix/store/".len()..];
+        if after.len() > 33 && after.as_bytes()[32] == b'-' {
+            rest = &after[33..];
+        } else {
+            out.push_str("/nix/store/");
+            rest = after;
         }
     }
-    if let Ok(out) = Command::new("stty").arg("size").stderr(Stdio::null()).output() {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            let mut it = s.split_whitespace();
-            if let (Some(r), Some(c)) = (it.next(), it.next()) {
-                if let (Ok(rh), Ok(cw)) = (r.parse::<usize>(), c.parse::<usize>()) {
-                    if cw >= 40 && rh >= 12 {
-                        return (cw, rh);
-                    }
-                }
-            }
-        }
-    }
-    (96, 28)
+    out.push_str(rest);
+    out.trim().to_string()
 }
 
 fn fmt_dur(d: Duration) -> String {
@@ -750,13 +1172,6 @@ fn fmt_dur(d: Duration) -> String {
     } else {
         format!("{m:02}:{rem:02}")
     }
-}
-
-fn fmt_bar(pct: i32, width: usize) -> String {
-    let p = pct.clamp(0, 100) as usize;
-    let filled = ((p * width) + 50) / 100;
-    let filled = filled.min(width);
-    format!("[{}{}]", "#".repeat(filled), "-".repeat(width - filled))
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -786,22 +1201,38 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-fn fit_pad(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
-        let mut res = s.to_string();
-        res.push_str(&" ".repeat(max_chars - chars.len()));
-        res
-    } else if max_chars > 3 {
-        let mut res: String = chars[..max_chars - 3].iter().collect();
-        res.push_str("...");
-        res
-    } else {
-        chars[..max_chars].iter().collect()
+struct RawModeGuard;
+
+impl RawModeGuard {
+    fn enter() -> Option<Self> {
+        if io::stdin().is_terminal() && io::stdout().is_terminal() && enable_raw_mode().is_ok() {
+            Some(Self)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+    }
+}
+
+/// Drains any unread keystrokes/newlines left in the TTY buffer (for example from
+/// pressing Enter during the bootstrap phase or podman/docker PTY handoff) so
+/// prompts never auto-skip to their default value.
+fn flush_stdin_events() {
+    let Some(_guard) = RawModeGuard::enter() else {
+        return;
+    };
+    while event::poll(Duration::from_millis(35)).unwrap_or(false) {
+        let _ = event::read();
     }
 }
 
 fn read_line_prompt(prompt: &str) -> String {
+    flush_stdin_events();
     print!("{prompt}");
     let _ = io::stdout().flush();
     let mut line = String::new();
@@ -811,6 +1242,43 @@ fn read_line_prompt(prompt: &str) -> String {
 
 fn prompt_yes_no(question: &str, default_yes: bool) -> bool {
     let hint = if default_yes { "[Y/n]" } else { "[y/N]" };
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        flush_stdin_events();
+        print!("{question} {hint} ");
+        let _ = io::stdout().flush();
+        if let Some(_guard) = RawModeGuard::enter() {
+            loop {
+                if let Ok(Event::Key(k)) = event::read() {
+                    if k.kind != KeyEventKind::Press {
+                        continue;
+                    }
+                    if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+                        drop(_guard);
+                        println!("^C");
+                        std::process::exit(130);
+                    }
+                    match k.code {
+                        KeyCode::Enter => {
+                            drop(_guard);
+                            println!("{}", if default_yes { "yes" } else { "no" });
+                            return default_yes;
+                        }
+                        KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            drop(_guard);
+                            println!("yes");
+                            return true;
+                        }
+                        KeyCode::Char('n') | KeyCode::Char('N') => {
+                            drop(_guard);
+                            println!("no");
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
     let ans = read_line_prompt(&format!("{question} {hint} ")).to_ascii_lowercase();
     if ans.is_empty() {
         default_yes
@@ -819,11 +1287,117 @@ fn prompt_yes_no(question: &str, default_yes: bool) -> bool {
     }
 }
 
-fn prompt_choice(title: &str, options: &[(&str, &str)], default_idx: usize) -> usize {
+fn prompt_choice_owned(title: &str, options: &[(String, String)], default_idx: usize) -> usize {
+    let default_idx = default_idx.min(options.len().saturating_sub(1));
+    if io::stdin().is_terminal() && io::stdout().is_terminal() && !options.is_empty() {
+        flush_stdin_events();
+        println!();
+        let mut stdout = io::stdout();
+        let _ = execute!(
+            stdout,
+            SetForegroundColor(CtColor::White),
+            Print(title),
+            ResetColor,
+            Print("\n"),
+            SetForegroundColor(CtColor::DarkGrey),
+            Print("  (Use Up/Down arrows or number keys, then Enter)\n"),
+            ResetColor
+        );
+
+        let mut selected = default_idx;
+        let render_options = |sel: usize, first: bool| {
+            let mut out = io::stdout();
+            if !first {
+                let _ = execute!(out, MoveUp(options.len() as u16));
+            }
+            for (i, (label, desc)) in options.iter().enumerate() {
+                let _ = execute!(out, MoveToColumn(0), Clear(ClearType::CurrentLine));
+                if i == sel {
+                    if desc.is_empty() {
+                        let _ = execute!(
+                            out,
+                            SetForegroundColor(CtColor::Cyan),
+                            Print(format!("  ▸ [{}] {label}\r\n", i + 1)),
+                            ResetColor
+                        );
+                    } else {
+                        let _ = execute!(
+                            out,
+                            SetForegroundColor(CtColor::Cyan),
+                            Print(format!("  ▸ [{}] {:<20} ", i + 1, label)),
+                            SetForegroundColor(CtColor::White),
+                            Print(format!("{desc}\r\n")),
+                            ResetColor
+                        );
+                    }
+                } else if desc.is_empty() {
+                    let _ = execute!(
+                        out,
+                        SetForegroundColor(CtColor::Grey),
+                        Print(format!("    [{}] {label}\r\n", i + 1)),
+                        ResetColor
+                    );
+                } else {
+                    let _ = execute!(
+                        out,
+                        SetForegroundColor(CtColor::Grey),
+                        Print(format!("    [{}] {:<20} ", i + 1, label)),
+                        SetForegroundColor(CtColor::DarkGrey),
+                        Print(format!("{desc}\r\n")),
+                        ResetColor
+                    );
+                }
+            }
+            let _ = out.flush();
+        };
+
+        if let Some(_guard) = RawModeGuard::enter() {
+            render_options(selected, true);
+            loop {
+                if let Ok(Event::Key(k)) = event::read() {
+                    if k.kind != KeyEventKind::Press {
+                        continue;
+                    }
+                    if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+                        drop(_guard);
+                        println!();
+                        std::process::exit(130);
+                    }
+                    match k.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            selected = if selected == 0 { options.len() - 1 } else { selected - 1 };
+                            render_options(selected, false);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            selected = (selected + 1) % options.len();
+                            render_options(selected, false);
+                        }
+                        KeyCode::Enter => {
+                            return selected;
+                        }
+                        KeyCode::Char(ch) if ch.is_ascii_digit() => {
+                            let n = (ch as u8 - b'0') as usize;
+                            if n >= 1 && n <= options.len() {
+                                selected = n - 1;
+                                render_options(selected, false);
+                                return selected;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     println!();
     println!("{title}");
     for (i, (label, desc)) in options.iter().enumerate() {
-        println!("  [{}] {:<18} {}", i + 1, label, desc);
+        if desc.is_empty() {
+            println!("  [{}] {label}", i + 1);
+        } else {
+            println!("  [{}] {:<20} {desc}", i + 1, label);
+        }
     }
     loop {
         let raw = read_line_prompt(&format!(
@@ -841,6 +1415,127 @@ fn prompt_choice(title: &str, options: &[(&str, &str)], default_idx: usize) -> u
         }
         println!("Enter a number between 1 and {}.", options.len());
     }
+}
+
+fn prompt_choice(title: &str, options: &[(&str, &str)], default_idx: usize) -> usize {
+    let owned: Vec<(String, String)> = options
+        .iter()
+        .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+        .collect();
+    prompt_choice_owned(title, &owned, default_idx)
+}
+
+fn parse_macos_probe(out: &str) -> (bool, bool, bool) {
+    let mut xcode = false;
+    let mut rust = false;
+    let mut nix = false;
+    for line in out.lines() {
+        let l = line.trim();
+        if l == "XCODE=1" { xcode = true; }
+        if l == "RUST=1" { rust = true; }
+        if l == "NIX=1" { nix = true; }
+    }
+    (xcode, rust, nix)
+}
+
+fn probe_remote_macos_tools(cli: &Cli, choices: &SavedChoices) -> (bool, bool, bool) {
+    let mut ssh = ssh_tool_cmd("ssh", cli.no_sandbox, choices.jobs);
+    ssh.args(["-p", &choices.ssh_port, "-o", "ConnectTimeout=10"]);
+    if !choices.ssh_key.is_empty() {
+        ssh.args(["-i", &choices.ssh_key]);
+    }
+    ssh.arg(&choices.ssh_target).arg(
+        r#"export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; x=0; r=0; n=0; xcode-select -p >/dev/null 2>&1 && command -v codesign >/dev/null 2>&1 && command -v cc >/dev/null 2>&1 && x=1; (command -v cargo >/dev/null 2>&1 || [ -x "$HOME/.cargo/bin/cargo" ]) && r=1; (command -v nix >/dev/null 2>&1 || [ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]) && n=1; printf 'XCODE=%d\nRUST=%d\nNIX=%d\n' "$x" "$r" "$n""#,
+    );
+    match ssh.output() {
+        Ok(o) if o.status.success() => parse_macos_probe(&String::from_utf8_lossy(&o.stdout)),
+        _ => (false, false, false),
+    }
+}
+
+fn detect_civ3_installations_native(host_os: &str) -> Vec<String> {
+    let script = if host_os == "macos" {
+        r#"
+check_dir() {
+  local d="$1"
+  [ -n "$d" ] && [ -d "$d" ] || return 0
+  if [ -f "$d/Conquests/Civ3Conquests.exe" ] || [ -f "$d/Civ3Conquests.exe" ]; then
+    local canon
+    canon=$(cd "$d" 2>/dev/null && pwd -P || printf '%s' "$d")
+    case ":$SEEN:" in
+      *":$canon:"*) ;;
+      *) SEEN="${SEEN}:${canon}"; printf '%s\n' "$canon" ;;
+    esac
+  fi
+}
+SEEN=""
+check_dir "$HOME/Library/Application Support/civ3r/game-transfer/extracted/Civilization III Complete"
+check_dir "$HOME/Library/Application Support/civ3r/game/Civilization III Complete"
+for sroot in "$HOME/Library/Application Support/Steam" "$HOME/.steam/steam" "$HOME/.local/share/Steam"; do
+  [ -d "$sroot" ] || continue
+  check_dir "$sroot/steamapps/common/Sid Meier's Civilization III Complete"
+  vdf="$sroot/steamapps/libraryfolders.vdf"
+  if [ -f "$vdf" ]; then
+    while IFS= read -r lib; do
+      [ -n "$lib" ] && check_dir "$lib/steamapps/common/Sid Meier's Civilization III Complete"
+    done < <(sed -nE 's/.*"path"[[:space:]]+"([^"]+)".*/\1/p' "$vdf" 2>/dev/null || true)
+  fi
+done
+for d in "$HOME/Games/Civilization III Complete" "$HOME/GOG Games/Civilization III Complete" "/Applications/Civilization III Complete" "$HOME/Applications/Civilization III Complete"; do
+  check_dir "$d"
+done
+"#
+    } else {
+        r#"
+check_dir() {
+  local d="$1"
+  [ -n "$d" ] && [ -d "$d" ] || return 0
+  if [ -f "$d/Conquests/Civ3Conquests.exe" ] || [ -f "$d/Civ3Conquests.exe" ]; then
+    local canon
+    canon=$(cd "$d" 2>/dev/null && pwd -P || printf '%s' "$d")
+    case ":$SEEN:" in
+      *":$canon:"*) ;;
+      *) SEEN="${SEEN}:${canon}"; printf '%s\n' "$canon" ;;
+    esac
+  fi
+}
+SEEN=""
+for sroot in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.steam/root" "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam" "$HOME/snap/steam/common/.local/share/Steam"; do
+  [ -d "$sroot" ] || continue
+  check_dir "$sroot/steamapps/common/Sid Meier's Civilization III Complete"
+  vdf="$sroot/steamapps/libraryfolders.vdf"
+  if [ -f "$vdf" ]; then
+    while IFS= read -r lib; do
+      [ -n "$lib" ] && check_dir "$lib/steamapps/common/Sid Meier's Civilization III Complete"
+    done < <(sed -nE 's/.*"path"[[:space:]]+"([^"]+)".*/\1/p' "$vdf" 2>/dev/null || true)
+  fi
+done
+for d in "${XDG_DATA_HOME:-$HOME/.local/share}/civ3r/game/Civilization III Complete" "$HOME/Games/Civilization III Complete" "$HOME/GOG Games/Civilization III Complete"; do
+  check_dir "$d"
+done
+"#
+    };
+    match Command::new("bash").args(["-c", script]).output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn tail_log_lines(path: &Path, count: usize) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(count);
+    lines[start..].to_vec()
 }
 
 fn load_kv(path: &Path) -> BTreeMap<String, String> {
@@ -984,7 +1679,25 @@ where
                 None => break,
             }
         }
-        tui.render(false);
+        let mut force_redraw = false;
+        while tui.use_tui && event::poll(Duration::ZERO).unwrap_or(false) {
+            match event::read() {
+                Ok(Event::Resize(_, _)) => {
+                    force_redraw = true;
+                }
+                Ok(Event::Key(k))
+                    if k.kind == KeyEventKind::Press
+                        && k.modifiers.contains(KeyModifiers::CONTROL)
+                        && k.code == KeyCode::Char('c') =>
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("cancelled by user (Ctrl+C)".to_string());
+                }
+                _ => {}
+            }
+        }
+        tui.render(force_redraw);
         if let Some(st) = child.try_wait().map_err(|e| format!("wait error: {e}"))? {
             break st;
         }
@@ -1216,7 +1929,71 @@ fn read_repo_head(repo_dir: &Path, no_sandbox: bool, jobs: Option<usize>) -> Opt
     if rev.len() >= 7 { Some(rev) } else { None }
 }
 
-fn resolve_interactive_choices(cli: &Cli, rpc: Option<&HostRpc>) -> (SavedChoices, Option<String>) {
+fn prompt_macos_tool_plan(
+    cli: &Cli,
+    rpc: Option<&HostRpc>,
+    choices: &SavedChoices,
+    interactive: bool,
+) -> MacosToolPlan {
+    let mut plan = MacosToolPlan::default();
+    if choices.target_os != "macos" || cli.backend == "native" || cli.dry_run {
+        return plan;
+    }
+
+    let is_remote = choices.install_location == "remote";
+    let target_label = if is_remote {
+        format!("remote Mac ({})", choices.ssh_target)
+    } else {
+        "this Mac".to_string()
+    };
+
+    let (has_xcode, has_rust, has_nix) = if is_remote {
+        probe_remote_macos_tools(cli, choices)
+    } else if let Some(r) = rpc {
+        r.probe_macos_tools()
+    } else {
+        (false, false, false)
+    };
+
+    plan.has_xcode_clt = has_xcode;
+    plan.has_rust = has_rust;
+    plan.has_nix = has_nix;
+
+    if !interactive {
+        plan.install_xcode_clt = !has_xcode;
+        plan.install_rust = !has_rust && !has_nix;
+        return plan;
+    }
+
+    if !has_xcode {
+        println!();
+        println!(
+            "Native macOS Metal compilation and code signing on {target_label} require Apple Xcode Command Line Tools (clang, Metal SDK, codesign)."
+        );
+        plan.install_xcode_clt = prompt_yes_no(
+            &format!("Install Xcode Command Line Tools on {target_label} before building?"),
+            true,
+        );
+    }
+
+    if !has_rust && !has_nix {
+        println!();
+        println!(
+            "Neither Rust (cargo) nor Nix was detected on {target_label}. Compiling the native macOS Metal binaries requires Rust (rustup, ~300 MB, no admin required)."
+        );
+        plan.install_rust = prompt_yes_no(
+            &format!("Install Rust (rustup) on {target_label} before building?"),
+            true,
+        );
+    }
+
+    plan
+}
+
+fn resolve_interactive_choices(
+    cli: &Cli,
+    rpc: Option<&HostRpc>,
+) -> (SavedChoices, Option<String>, MacosToolPlan) {
     let saved = load_saved_choices(&cli.state_dir);
     let interactive = !cli.yes && !cli.reuse_saved && io::stdin().is_terminal();
     let installed_rev = read_installed_civ3r_rev(&cli.state_dir);
@@ -1224,7 +2001,8 @@ fn resolve_interactive_choices(cli: &Cli, rpc: Option<&HostRpc>) -> (SavedChoice
     if cli.reuse_saved {
         if let Some(mut s) = saved {
             apply_cli_overrides(cli, &mut s);
-            return (s, installed_rev);
+            let plan = prompt_macos_tool_plan(cli, rpc, &s, false);
+            return (s, installed_rev, plan);
         }
     }
 
@@ -1242,7 +2020,8 @@ fn resolve_interactive_choices(cli: &Cli, rpc: Option<&HostRpc>) -> (SavedChoice
                     std::process::exit(0);
                 }
             }
-            return (s, installed_rev);
+            let plan = prompt_macos_tool_plan(cli, rpc, &s, interactive);
+            return (s, installed_rev, plan);
         }
         eprintln!("No previous installation state found; running initial setup.");
     }
@@ -1302,27 +2081,29 @@ fn resolve_interactive_choices(cli: &Cli, rpc: Option<&HostRpc>) -> (SavedChoice
                 }
                 let mut s = prev.clone();
                 apply_cli_overrides(cli, &mut s);
-                return (s, installed_rev);
+                let plan = prompt_macos_tool_plan(cli, rpc, &s, interactive);
+                return (s, installed_rev, plan);
             }
         }
     } else if cli.yes {
         if let Some(mut s) = saved {
             apply_cli_overrides(cli, &mut s);
-            return (s, installed_rev);
+            let plan = prompt_macos_tool_plan(cli, rpc, &s, false);
+            return (s, installed_rev, plan);
         }
     }
 
     let mut c = SavedChoices::default();
     c.target_os = match cli.host_os.as_str() {
         "windows" => "windows".to_string(),
-        "macos" if cli.backend == "native" => "macos".to_string(),
-        "macos" => "windows".to_string(),
+        "macos" => "macos".to_string(),
         _ => "linux".to_string(),
     };
     apply_cli_overrides(cli, &mut c);
 
     if !interactive {
-        return (c, installed_rev);
+        let plan = prompt_macos_tool_plan(cli, rpc, &c, false);
+        return (c, installed_rev, plan);
     }
 
     println!();
@@ -1351,7 +2132,7 @@ fn resolve_interactive_choices(cli: &Cli, rpc: Option<&HostRpc>) -> (SavedChoice
                 &[
                     ("Windows", "Cross-compile in container & deploy over SSH"),
                     ("Linux", "Compile in container & install .deb or bundle over SSH"),
-                    ("macOS", "Build natively on the remote Mac over SSH"),
+                    ("macOS", "Cross-build DLLs in container & compile native Metal on the remote Mac"),
                 ],
                 0,
             );
@@ -1362,15 +2143,21 @@ fn resolve_interactive_choices(cli: &Cli, rpc: Option<&HostRpc>) -> (SavedChoice
             }
             .to_string();
         } else if cli.host_os == "macos" && cli.backend != "native" {
-            println!();
-            println!("Note: A Linux container on macOS builds the Windows bundle (native macOS Metal builds require native macOS Nix).");
-            c.target_os = "windows".to_string();
+            let t_idx = prompt_choice(
+                "Select build target for this Mac:",
+                &[
+                    ("macOS", "Native Metal renderer for this Mac (builds DLLs in container, compiles & signs on macOS)"),
+                    ("Windows", "Cross-compile a Windows bundle on this Mac"),
+                ],
+                0,
+            );
+            c.target_os = if t_idx == 1 { "windows" } else { "macos" }.to_string();
         } else {
             c.target_os = cli.host_os.clone();
         }
     }
 
-    // 3. Remote SSH or local game folder discovery via Host RPC!
+    // 3. Remote SSH or local game folder discovery (Steam libraries + existing installs)
     if c.install_location == "remote" {
         if cli.opt_ssh_target.is_none() {
             loop {
@@ -1404,32 +2191,56 @@ fn resolve_interactive_choices(cli: &Cli, rpc: Option<&HostRpc>) -> (SavedChoice
             ));
         }
     } else if cli.opt_game_dir.is_none() {
-        // Dynamically scan the host for Civilization III via Host RPC, and also allow
-        // fetching the Civilization III game files from another machine over SSH!
-        let detected = rpc.map(|r| r.detect_civ3_installations()).unwrap_or_default();
-        let src_idx = prompt_choice(
+        let detected = match rpc {
+            Some(r) => r.detect_civ3_installations(),
+            None => detect_civ3_installations_native(&cli.host_os),
+        };
+
+        let mut options: Vec<(String, String)> = Vec::new();
+        println!();
+        if detected.is_empty() {
+            println!("No Civilization III: Complete installation was found in common or Steam locations on this machine.");
+        } else {
+            println!(
+                "Found {} Civilization III: Complete installation(s) on this {} host:",
+                detected.len(),
+                cli.host_os
+            );
+            for path in &detected {
+                options.push(("Detected install".to_string(), path.clone()));
+            }
+        }
+        let custom_idx = options.len();
+        options.push((
+            "Local folder".to_string(),
+            if detected.is_empty() {
+                "Enter a folder path on this machine".to_string()
+            } else {
+                "Enter a different folder path on this machine".to_string()
+            },
+        ));
+        let ssh_idx = options.len();
+        options.push((
+            "Copy over SSH".to_string(),
+            "Fetch Civilization III files from another machine over SSH".to_string(),
+        ));
+        let build_only_idx = options.len();
+        options.push((
+            "Build only".to_string(),
+            "Compile bundle without touching any game folder".to_string(),
+        ));
+
+        let src_idx = prompt_choice_owned(
             "Where are your Civilization III: Complete (with C3X) game files?",
-            &[
-                (
-                    "Local folder",
-                    if detected.is_empty() {
-                        "Use an existing folder on this machine"
-                    } else {
-                        "Use a detected or custom folder on this machine"
-                    },
-                ),
-                (
-                    "Copy over SSH",
-                    "Fetch Civilization III files from another machine over SSH",
-                ),
-                ("Build only", "Compile bundle without touching any game folder"),
-            ],
+            &options,
             0,
         );
 
-        if src_idx == 2 {
+        if src_idx < detected.len() {
+            c.game_dir = detected[src_idx].clone();
+        } else if src_idx == build_only_idx {
             c.game_dir.clear();
-        } else if src_idx == 1 {
+        } else if src_idx == ssh_idx {
             loop {
                 let t = read_line_prompt("Source SSH machine (e.g. user@192.168.1.50): ");
                 if !t.is_empty() {
@@ -1459,57 +2270,35 @@ fn resolve_interactive_choices(cli: &Cli, rpc: Option<&HostRpc>) -> (SavedChoice
             } else {
                 dst
             };
-        } else {
-            if !detected.is_empty() {
-                println!();
-                println!("Detected Civilization III installations on host:");
-                for (i, d) in detected.iter().enumerate() {
-                    println!("  [{}] {d}", i + 1);
-                }
-            }
+        } else if src_idx == custom_idx {
             loop {
-                let prompt = if detected.is_empty() {
-                    "Enter path to Civilization III Complete on host (or 'build-only'): ".to_string()
-                } else {
-                    format!(
-                        "Select [1-{}], enter a full folder path, or 'build-only': ",
-                        detected.len()
-                    )
-                };
-                let ans = read_line_prompt(&prompt);
+                let ans = read_line_prompt(
+                    "Enter path to Civilization III Complete on host (or 'build-only'): ",
+                );
                 if ans.eq_ignore_ascii_case("build-only") {
                     c.game_dir.clear();
                     break;
                 }
-                let cand = if let Ok(n) = ans.parse::<usize>() {
-                    if n >= 1 && n <= detected.len() {
-                        detected[n - 1].clone()
-                    } else {
-                        ans
-                    }
-                } else {
-                    ans
-                };
-                if cand.is_empty() {
+                if ans.is_empty() {
                     continue;
                 }
                 if let Some(r) = rpc {
-                    match r.validate_civ3_dir(&cand) {
+                    match r.validate_civ3_dir(&ans) {
                         Ok(true) => {
-                            c.game_dir = cand;
+                            c.game_dir = ans;
                             break;
                         }
                         Ok(false) => {
-                            println!("Civ3Conquests.exe was not found in '{cand}'. Try again.");
+                            println!("Civ3Conquests.exe was not found in '{ans}'. Try again.");
                         }
                         Err(e) => {
                             println!("Could not validate path on host ({e}); accepting as entered.");
-                            c.game_dir = cand;
+                            c.game_dir = ans;
                             break;
                         }
                     }
                 } else {
-                    c.game_dir = cand;
+                    c.game_dir = ans;
                     break;
                 }
             }
@@ -1552,7 +2341,10 @@ fn resolve_interactive_choices(cli: &Cli, rpc: Option<&HostRpc>) -> (SavedChoice
         }
     }
 
-    (c, installed_rev)
+    // 6. macOS host prerequisites (ask before installing Xcode CLT / Rust)
+    let macos_plan = prompt_macos_tool_plan(cli, rpc, &c, interactive);
+
+    (c, installed_rev, macos_plan)
 }
 
 fn apply_cli_overrides(cli: &Cli, c: &mut SavedChoices) {
@@ -1574,6 +2366,9 @@ fn parse_args() -> Result<Cli, String> {
         host_os: env::consts::OS.to_string(),
         backend: "podman".to_string(),
         container_name: "civ3r-nix-builder".to_string(),
+        work_volume: "civ3r-nix-work".to_string(),
+        nix_volume: "civ3r-nix-store".to_string(),
+        podman_was_running: true,
         repo_url: DEFAULT_CIV3R_URL.to_string(),
         branch: "master".to_string(),
         tui_branch: "main".to_string(),
@@ -1582,6 +2377,7 @@ fn parse_args() -> Result<Cli, String> {
         tui_bin: PathBuf::from("/work/bin/civ3r-installer-tui"),
         host_rpc_dir: Some(PathBuf::from("/host-rpc")),
         log_file: PathBuf::from("/work/civ3r-installer.log"),
+        host_log_file: None,
         saved_build_prog: None,
         has_admin: true,
         no_sandbox: false,
@@ -1628,6 +2424,9 @@ fn parse_args() -> Result<Cli, String> {
             "--host-os" => cli.host_os = take_val("--host-os")?,
             "--backend" => cli.backend = take_val("--backend")?,
             "--container-name" => cli.container_name = take_val("--container-name")?,
+            "--work-volume" => cli.work_volume = take_val("--work-volume")?,
+            "--nix-volume" => cli.nix_volume = take_val("--nix-volume")?,
+            "--podman-was-running" => cli.podman_was_running = take_val("--podman-was-running")? == "1",
             "--location" => cli.opt_location = Some(take_val("--location")?),
             "--target" => cli.opt_target = Some(take_val("--target")?),
             "--package-format" => cli.opt_format = Some(take_val("--package-format")?),
@@ -1657,6 +2456,7 @@ fn parse_args() -> Result<Cli, String> {
             "--tui-bin" => cli.tui_bin = PathBuf::from(take_val("--tui-bin")?),
             "--host-rpc-dir" => cli.host_rpc_dir = Some(PathBuf::from(take_val("--host-rpc-dir")?)),
             "--log-file" => cli.log_file = PathBuf::from(take_val("--log-file")?),
+            "--host-log-file" => cli.host_log_file = Some(take_val("--host-log-file")?),
             "--saved-build-prog" => cli.saved_build_prog = Some(PathBuf::from(take_val("--saved-build-prog")?)),
             "--no-sandbox" => cli.no_sandbox = true,
             "--skip-self-update" => cli.skip_self_update = true,
@@ -1686,16 +2486,31 @@ fn main() {
     };
 
     let rpc = HostRpc::from_cli(&cli);
-    let (choices, prev_civ3r_rev) = resolve_interactive_choices(&cli, rpc.as_ref());
+
+    // Always stage a safe default headless post-exit script on the host right away
+    // (stops the container and shuts down Podman VM if it wasn't running before)
+    // so even an early error or Ctrl+C never leaves the container/VM running.
+    if matches!(cli.backend.as_str(), "docker" | "podman") {
+        if let Some(ref r) = rpc {
+            r.write_post_exit_script(&cli, false);
+        }
+    }
+
+    let (choices, prev_civ3r_rev, macos_plan) = resolve_interactive_choices(&cli, rpc.as_ref());
     if !cli.dry_run {
         save_choices(&cli.state_dir, &choices);
     }
 
     let is_remote = choices.install_location == "remote";
     let fetch_game_via_ssh = !is_remote && !choices.source_ssh_target.is_empty() && !choices.source_ssh_dir.is_empty();
+    let container_backend = matches!(cli.backend.as_str(), "podman" | "docker");
+    let macos_hybrid = choices.target_os == "macos" && container_backend;
     let remote_macos = is_remote && choices.target_os == "macos";
+    let local_macos_hybrid = !is_remote && macos_hybrid;
+    let need_macos_tool_install =
+        macos_hybrid && (macos_plan.install_xcode_clt || macos_plan.install_rust);
     let want_deb = choices.target_os == "linux" && choices.package_format == "deb";
-    let local_container_handoff = !is_remote && rpc.is_some() && matches!(cli.backend.as_str(), "podman" | "docker");
+    let local_container_handoff = !is_remote && !local_macos_hybrid && rpc.is_some() && container_backend;
 
     let mut step_names = vec![
         "Check for newer installer TUI".to_string(),
@@ -1704,10 +2519,18 @@ fn main() {
     if fetch_game_via_ssh {
         step_names.push(format!("Fetch Civilization III files from {}", choices.source_ssh_target));
     }
-    if remote_macos {
-        step_names.push(format!("Build macOS bundle remotely on {}", choices.ssh_target));
+    step_names.push("Clone / update Civ3Renderer".to_string());
+    if macos_hybrid {
+        step_names.push("Cross-build macOS companion DLLs & GPU shaders".to_string());
+        if need_macos_tool_install {
+            step_names.push("Install Xcode Command Line Tools / Rust on macOS".to_string());
+        }
+        if remote_macos {
+            step_names.push(format!("Compile & sign native macOS Metal build on {}", choices.ssh_target));
+        } else {
+            step_names.push("Compile & sign native macOS Metal build on this Mac".to_string());
+        }
     } else {
-        step_names.push("Clone / update Civ3Renderer".to_string());
         step_names.push(format!("Compile Civ3Renderer ({})", choices.target_os));
         if want_deb {
             step_names.push("Package Linux .deb installer".to_string());
@@ -1743,7 +2566,7 @@ fn main() {
         if cli.dry_run {
             tui.log("[dry-run] Would verify nix --version and flakes.");
             if let Some(ref r) = rpc {
-                if let Ok((0, out)) = r.exec("echo HOST_RPC_ALIVE") {
+                if let Ok((0, out)) = r.exec_with_timeout("echo HOST_RPC_ALIVE", Duration::from_secs(1)) {
                     tui.log(&format!("Host RPC verified: {}", out.trim()));
                 }
             }
@@ -1861,107 +2684,277 @@ fn main() {
             idx += 1;
         }
 
-        let mut artifact_path = String::new();
-        let mut artifact_kind = String::new();
-
-        if remote_macos {
-            tui.start_step(
-                idx,
-                &format!("Building Civ3Renderer natively on remote macOS host {}...", choices.ssh_target),
+        // Clone / update Civ3Renderer
+        tui.start_step(
+            idx,
+            &format!("Fetching Civ3Renderer into {}...", cli.repo_dir.display()),
+        );
+        if cli.dry_run {
+            tui.log(&format!(
+                "[dry-run] Would clone/update {} (branch {}) into {}",
+                cli.repo_url,
+                cli.branch,
+                cli.repo_dir.display()
+            ));
+            thread::sleep(Duration::from_millis(120));
+            tui.complete_step(idx, "dry-run", false);
+        } else if cli.repo_dir.join(".git").exists() {
+            let repo_str = cli.repo_dir.to_string_lossy().to_string();
+            let fetch = tool_or_nix_cmd(
+                "git",
+                "nixpkgs#git",
+                cli.no_sandbox,
+                choices.jobs,
+                &["-C", &repo_str, "fetch", "origin", &cli.branch],
             );
-            if cli.dry_run {
-                tui.log(&format!(
-                    "[dry-run] Would SSH to {}:{} and run nix run .#build-macos",
-                    choices.ssh_target, choices.ssh_port
-                ));
-                thread::sleep(Duration::from_millis(120));
-                tui.complete_step(idx, "dry-run", false);
-            } else {
-                let mut cmd = ssh_tool_cmd("ssh", cli.no_sandbox, choices.jobs);
-                cmd.args(["-p", &choices.ssh_port]);
-                if !choices.ssh_key.is_empty() {
-                    cmd.args(["-i", &choices.ssh_key]);
-                }
-                let remote_script = format!(
-                    "set -e; [ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh; \
-                     if [ -d ~/Civ3Renderer/.git ]; then git -C ~/Civ3Renderer fetch origin {br} && git -C ~/Civ3Renderer checkout {br} && git -C ~/Civ3Renderer merge --ff-only origin/{br}; \
-                     else git clone --branch {br} {url} ~/Civ3Renderer; fi; \
-                     cd ~/Civ3Renderer && nix --extra-experimental-features 'nix-command flakes' run .#build-macos",
-                    br = cli.branch,
-                    url = cli.repo_url
+            run_streamed(&mut tui, fetch, |line, t| t.log(line)).map_err(|e| (idx, e))?;
+            let st_out = tool_or_nix_cmd(
+                "git",
+                "nixpkgs#git",
+                cli.no_sandbox,
+                choices.jobs,
+                &["-C", &repo_str, "status", "--porcelain"],
+            )
+            .output()
+            .map_err(|e| (idx, format!("git status failed: {e}")))?;
+            if st_out.stdout.is_empty() {
+                let target_ref = format!("origin/{}", cli.branch);
+                let co = tool_or_nix_cmd(
+                    "git",
+                    "nixpkgs#git",
+                    cli.no_sandbox,
+                    choices.jobs,
+                    &["-C", &repo_str, "checkout", "-B", &cli.branch, &target_ref],
                 );
-                cmd.arg(&choices.ssh_target).arg(remote_script);
-                run_streamed(&mut tui, cmd, |line, t| t.log(line)).map_err(|e| (idx, e))?;
-                tui.complete_step(idx, "built on remote Mac", false);
+                run_streamed(&mut tui, co, |line, t| t.log(line)).map_err(|e| (idx, e))?;
             }
-            artifact_path = format!("{}:~/Civ3Renderer/dist/macos", choices.ssh_target);
-            artifact_kind = "remote-macos".to_string();
-            idx += 1;
+            tui.complete_step(idx, &cli.branch, false);
         } else {
-            // Clone / update Civ3Renderer
-            tui.start_step(
-                idx,
-                &format!("Fetching Civ3Renderer into {}...", cli.repo_dir.display()),
-            );
-            if cli.dry_run {
-                tui.log(&format!(
-                    "[dry-run] Would clone/update {} (branch {}) into {}",
-                    cli.repo_url,
-                    cli.branch,
-                    cli.repo_dir.display()
-                ));
-                thread::sleep(Duration::from_millis(120));
-                tui.complete_step(idx, "dry-run", false);
-            } else if cli.repo_dir.join(".git").exists() {
-                let repo_str = cli.repo_dir.to_string_lossy().to_string();
-                let fetch = tool_or_nix_cmd(
-                    "git",
-                    "nixpkgs#git",
-                    cli.no_sandbox,
-                    choices.jobs,
-                    &["-C", &repo_str, "fetch", "origin", &cli.branch],
-                );
-                run_streamed(&mut tui, fetch, |line, t| t.log(line)).map_err(|e| (idx, e))?;
-                let st_out = tool_or_nix_cmd(
-                    "git",
-                    "nixpkgs#git",
-                    cli.no_sandbox,
-                    choices.jobs,
-                    &["-C", &repo_str, "status", "--porcelain"],
-                )
-                .output()
-                .map_err(|e| (idx, format!("git status failed: {e}")))?;
-                if st_out.stdout.is_empty() {
-                    let target_ref = format!("origin/{}", cli.branch);
-                    let co = tool_or_nix_cmd(
-                        "git",
-                        "nixpkgs#git",
-                        cli.no_sandbox,
-                        choices.jobs,
-                        &["-C", &repo_str, "checkout", "-B", &cli.branch, &target_ref],
-                    );
-                    run_streamed(&mut tui, co, |line, t| t.log(line)).map_err(|e| (idx, e))?;
-                }
-                tui.complete_step(idx, &cli.branch, false);
-            } else {
-                if let Some(parent) = cli.repo_dir.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let repo_str = cli.repo_dir.to_string_lossy().to_string();
-                let clone = tool_or_nix_cmd(
-                    "git",
-                    "nixpkgs#git",
-                    cli.no_sandbox,
-                    choices.jobs,
-                    &["clone", "--branch", &cli.branch, &cli.repo_url, &repo_str],
-                );
-                run_streamed(&mut tui, clone, |line, t| t.log(line)).map_err(|e| (idx, e))?;
-                tui.complete_step(idx, &cli.branch, false);
+            if let Some(parent) = cli.repo_dir.parent() {
+                let _ = fs::create_dir_all(parent);
             }
+            let repo_str = cli.repo_dir.to_string_lossy().to_string();
+            let clone = tool_or_nix_cmd(
+                "git",
+                "nixpkgs#git",
+                cli.no_sandbox,
+                choices.jobs,
+                &["clone", "--branch", &cli.branch, &cli.repo_url, &repo_str],
+            );
+            run_streamed(&mut tui, clone, |line, t| t.log(line)).map_err(|e| (idx, e))?;
+            tui.complete_step(idx, &cli.branch, false);
+        }
+        idx += 1;
+
+        let mut artifact_path = String::new();
+        let mut artifact_kind: String;
+
+        if macos_hybrid {
+            // Cross-build companion 32-bit Windows DLLs + SPIR-V shader inside container
+            let build_app = ".#build-macos-dlls";
+            tui.start_step(idx, "Cross-building 32-bit Windows DLLs & GPU shaders for macOS...");
+            tui.sub_percent = 5;
+            tui.sub_detail = "Evaluating Nix flake & fetching build dependencies...".to_string();
+            tui.render(true);
+
+            if cli.dry_run {
+                for (p, m) in [(40, "Building i686 DLLs"), (80, "Compiling SPIR-V shaders"), (100, "Staged")] {
+                    tui.sub_percent = p;
+                    tui.sub_detail = m.to_string();
+                    tui.log(&format!("[dry-run] {m}"));
+                    tui.render(true);
+                    thread::sleep(Duration::from_millis(120));
+                }
+                tui.complete_step(idx, "dry-run", false);
+            } else {
+                let mut cmd = nix_cmd(cli.no_sandbox, choices.jobs);
+                cmd.args(["run", build_app]).current_dir(&cli.repo_dir);
+                let mut crate_count: i32 = 0;
+                run_streamed(&mut tui, cmd, |line, t| {
+                    t.log(line);
+                    if line.contains("copying path '/nix/store/") || line.contains("downloading 'https://") {
+                        if t.sub_percent < 25 { t.sub_percent = 20; }
+                        t.sub_detail = "Fetching Nix store packages...".to_string();
+                    } else if line.contains("rustup") || line.contains("toolchain") {
+                        if t.sub_percent < 35 { t.sub_percent = 30; }
+                        t.sub_detail = "Setting up Rust toolchain...".to_string();
+                    } else if line.contains("civ3-shaders") || line.contains("spirv") {
+                        if t.sub_percent < 75 { t.sub_percent = 70; }
+                        t.sub_detail = "Precompiling GPU shaders (SPIR-V)...".to_string();
+                    } else if let Some(rest) = line.trim_start().strip_prefix("Compiling ") {
+                        crate_count += 1;
+                        let est = (35 + crate_count / 6).min(88);
+                        if est > t.sub_percent { t.sub_percent = est; }
+                        let name = rest.split_whitespace().next().unwrap_or(rest);
+                        t.sub_detail = format!("Compiling {name} ({crate_count} crates)...");
+                    }
+                })
+                .map_err(|e| (idx, e))?;
+                tui.sub_percent = 100;
+                tui.complete_step(idx, "dist/macos-dlls", false);
+            }
+            let dlls_dir = cli
+                .repo_dir
+                .join("dist/macos-dlls")
+                .to_string_lossy()
+                .to_string();
             idx += 1;
 
-            // Compile target
+            // Optional step: Install consented Xcode CLT / Rust on the target Mac
+            if need_macos_tool_install {
+                tui.start_step(idx, "Installing consented macOS build tools...");
+                if cli.dry_run {
+                    tui.log(&format!(
+                        "[dry-run] Would install on Mac: xcode_clt={}, rust={}",
+                        macos_plan.install_xcode_clt, macos_plan.install_rust
+                    ));
+                    thread::sleep(Duration::from_millis(120));
+                    tui.complete_step(idx, "dry-run", false);
+                } else if remote_macos {
+                    let mut cmd = ssh_tool_cmd("ssh", cli.no_sandbox, choices.jobs);
+                    cmd.args(["-p", &choices.ssh_port]);
+                    if !choices.ssh_key.is_empty() {
+                        cmd.args(["-i", &choices.ssh_key]);
+                    }
+                    let remote_setup = format!(
+                        r#"set -euo pipefail
+if [ '{ix}' = '1' ] && ! xcode-select -p >/dev/null 2>&1; then
+  echo "Installing Xcode Command Line Tools on remote Mac..."
+  xcode-select --install >/dev/null 2>&1 || true
+  if ! xcode-select -p >/dev/null 2>&1; then
+    label=$(softwareupdate -l 2>/dev/null | sed -nE 's/^\* Label: (Command Line Tools.*)/\1/p' | head -n 1 || true)
+    if [ -n "$label" ]; then
+      softwareupdate -i "$label" --verbose || true
+    fi
+  fi
+fi
+if [ '{ir}' = '1' ] && ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
+fi
+"#,
+                        ix = if macos_plan.install_xcode_clt { 1 } else { 0 },
+                        ir = if macos_plan.install_rust { 1 } else { 0 },
+                    );
+                    cmd.arg(&choices.ssh_target).arg(remote_setup);
+                    run_streamed(&mut tui, cmd, |line, t| t.log(line)).map_err(|e| (idx, e))?;
+                    tui.complete_step(idx, "tools ready", false);
+                } else if let Some(ref r) = rpc {
+                    tui.sub_detail = "Confirm the macOS dialog if Xcode CLT prompt appears...".to_string();
+                    tui.render(true);
+                    let out = r
+                        .install_macos_tools(macos_plan.install_xcode_clt, macos_plan.install_rust)
+                        .map_err(|e| (idx, e))?;
+                    for line in out.lines() {
+                        tui.log(line);
+                    }
+                    tui.complete_step(idx, "tools ready", false);
+                }
+                idx += 1;
+            }
+
+            // Native macOS Metal compilation + codesign on the Mac
+            if remote_macos {
+                tui.start_step(
+                    idx,
+                    &format!("Compiling & signing native macOS build on {}...", choices.ssh_target),
+                );
+                if cli.dry_run {
+                    tui.log(&format!(
+                        "[dry-run] Would copy DLLs and build macOS Metal bundle on {}:{}",
+                        choices.ssh_target, choices.ssh_port
+                    ));
+                    thread::sleep(Duration::from_millis(120));
+                    tui.complete_step(idx, "dry-run", false);
+                } else {
+                    let mut ssh_mk = ssh_tool_cmd("ssh", cli.no_sandbox, choices.jobs);
+                    ssh_mk.args(["-p", &choices.ssh_port]);
+                    if !choices.ssh_key.is_empty() { ssh_mk.args(["-i", &choices.ssh_key]); }
+                    ssh_mk.arg(&choices.ssh_target).arg("mkdir -p ~/Civ3Renderer-dlls");
+                    run_streamed(&mut tui, ssh_mk, |line, t| t.log(line)).map_err(|e| (idx, e))?;
+
+                    let mut scp = ssh_tool_cmd("scp", cli.no_sandbox, choices.jobs);
+                    scp.args(["-r", "-P", &choices.ssh_port]);
+                    if !choices.ssh_key.is_empty() { scp.args(["-i", &choices.ssh_key]); }
+                    scp.arg(format!("{dlls_dir}/."))
+                        .arg(format!("{}:~/Civ3Renderer-dlls/", choices.ssh_target));
+                    run_streamed(&mut tui, scp, |line, t| t.log(line)).map_err(|e| (idx, e))?;
+
+                    let mut cmd = ssh_tool_cmd("ssh", cli.no_sandbox, choices.jobs);
+                    cmd.args(["-p", &choices.ssh_port]);
+                    if !choices.ssh_key.is_empty() { cmd.args(["-i", &choices.ssh_key]); }
+                    let remote_script = format!(
+                        r#"set -euo pipefail
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+[ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+if [ -d ~/Civ3Renderer/.git ]; then
+  git -C ~/Civ3Renderer fetch origin {br} && git -C ~/Civ3Renderer checkout {br} && git -C ~/Civ3Renderer merge --ff-only origin/{br}
+else
+  git clone --branch {br} {url} ~/Civ3Renderer
+fi
+export CIV3R_BRIDGE="$HOME/Civ3Renderer-dlls/bin/IFC23.dll"
+export CIV3R_SOUND_DLL="$HOME/Civ3Renderer-dlls/bin/sound.dll"
+export CIV3R_STEAM_API_DLL="$HOME/Civ3Renderer-dlls/bin/steam_api.dll"
+export CIV3R_NATIVE_DLL="$HOME/Civ3Renderer-dlls/native/i386-windows/civ3r_native.dll"
+[ -d "$HOME/Civ3Renderer-dlls/directplay" ] && export CIV3R_DIRECTPLAY_DIR="$HOME/Civ3Renderer-dlls/directplay"
+[ -f "$HOME/Civ3Renderer-dlls/civ3_shaders.spv" ] && export CIV3_PRECOMPILED_SPV="$HOME/Civ3Renderer-dlls/civ3_shaders.spv"
+cd ~/Civ3Renderer
+if command -v cargo >/dev/null 2>&1; then
+  bash ./tools/build-variant macos "$HOME/Civ3Renderer/dist/macos"
+else
+  nix --extra-experimental-features 'nix-command flakes' run .#build-macos -- "$HOME/Civ3Renderer/dist/macos"
+fi
+for f in "$HOME/Civ3Renderer/dist/macos/bin/civ3-play-macos" "$HOME/Civ3Renderer/dist/macos/bin/civ3-app-macos" "$HOME/Civ3Renderer/dist/macos/native/aarch64-unix/civ3r_native.so" "$HOME/Civ3Renderer/dist/macos/native/x86_64-unix/civ3r_native.so"; do
+  [ -f "$f" ] && /usr/bin/codesign --force -s - "$f"
+done
+"#,
+                        br = cli.branch,
+                        url = cli.repo_url,
+                    );
+                    cmd.arg(&choices.ssh_target).arg(remote_script);
+                    run_streamed(&mut tui, cmd, |line, t| t.log(line)).map_err(|e| (idx, e))?;
+                    tui.complete_step(idx, "built & signed on remote Mac", false);
+                }
+                artifact_path = format!("{}:~/Civ3Renderer/dist/macos", choices.ssh_target);
+                artifact_kind = "remote-macos".to_string();
+                idx += 1;
+            } else {
+                tui.start_step(idx, "Compiling & signing native macOS Metal build on this Mac...");
+                tui.sub_detail = "Running native macOS build via host bridge...".to_string();
+                tui.render(true);
+                if cli.dry_run {
+                    tui.log("[dry-run] Would copy DLLs/source to macOS host, build Metal renderer, and codesign.");
+                    thread::sleep(Duration::from_millis(120));
+                    tui.complete_step(idx, "dry-run", false);
+                    artifact_path = "dist/macos".to_string();
+                } else if let Some(ref r) = rpc {
+                    let out = r
+                        .build_local_macos(
+                            &cli.backend,
+                            &cli.container_name,
+                            &cli.repo_dir.to_string_lossy(),
+                            &dlls_dir,
+                            choices.jobs,
+                            &choices.game_dir,
+                        )
+                        .map_err(|e| (idx, e))?;
+                    for line in out.lines() {
+                        tui.log(line);
+                        if let Some(p) = line.strip_prefix("Built and signed macOS bundle at: ") {
+                            artifact_path = p.trim().to_string();
+                        }
+                    }
+                    if artifact_path.is_empty() {
+                        artifact_path = "dist/macos".to_string();
+                    }
+                    tui.complete_step(idx, "built & signed on Mac", false);
+                }
+                artifact_kind = "macos-bundle".to_string();
+                idx += 1;
+            }
+        } else {
+            // Compile target inside container / native Nix
             let build_app = format!(".#build-{}", choices.target_os);
+            let expected_prog_tag = format!("build-{}", choices.target_os);
             tui.start_step(idx, &format!("Compiling Civ3Renderer ({build_app})..."));
             tui.sub_percent = 5;
             tui.sub_detail = "Evaluating Nix flake & fetching build dependencies...".to_string();
@@ -1977,19 +2970,20 @@ fn main() {
                 }
                 tui.complete_step(idx, "dry-run", false);
             } else {
-                let mut cmd = if let Some(ref prog) = cli.saved_build_prog {
-                    if prog.exists() {
-                        tui.log(&format!("Using pre-evaluated build program: {}", prog.display()));
-                        let mut c = Command::new(prog);
-                        if let Some(j) = choices.jobs {
-                            c.env("CARGO_BUILD_JOBS", j.to_string());
-                        }
-                        c
-                    } else {
-                        let mut c = nix_cmd(cli.no_sandbox, choices.jobs);
-                        c.args(["run", &build_app]);
-                        c
+                let use_saved = cli.saved_build_prog.as_ref().filter(|p| {
+                    p.exists()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.ends_with(&expected_prog_tag))
+                            .unwrap_or(false)
+                });
+                let mut cmd = if let Some(prog) = use_saved {
+                    tui.log(&format!("Using pre-evaluated build program: {}", prog.display()));
+                    let mut c = Command::new(prog);
+                    if let Some(j) = choices.jobs {
+                        c.env("CARGO_BUILD_JOBS", j.to_string());
                     }
+                    c
                 } else {
                     let mut c = nix_cmd(cli.no_sandbox, choices.jobs);
                     c.args(["run", &build_app]);
@@ -2143,6 +3137,13 @@ fn main() {
                     };
                     for line in out.lines() {
                         tui.log(line);
+                        if let Some(p) = line.strip_prefix("Installed to: ") {
+                            artifact_path = p.trim().to_string();
+                        } else if let Some(p) = line.strip_prefix("Copied output bundle to: ") {
+                            artifact_path = p.trim().to_string();
+                        } else if let Some(p) = line.strip_prefix("Copied Debian package to: ") {
+                            artifact_path = p.trim().to_string();
+                        }
                     }
                     tui.complete_step(idx, "installed on host", false);
                 }
@@ -2158,7 +3159,7 @@ fn main() {
             let nix_p = Path::new("/nix");
             let work_p = Path::new("/work");
             let tgt_p = cli.repo_dir.join("target");
-            if matches!(cli.backend.as_str(), "docker" | "podman") {
+            if container_backend {
                 measure_disk_usage(&[nix_p, work_p])
             } else {
                 measure_disk_usage(&[nix_p, tgt_p.as_path()])
@@ -2185,7 +3186,14 @@ fn main() {
             tui.exit();
             eprintln!("\nCiv3Renderer installer failed at step {}: {err}", step_idx + 1);
             if !cli.dry_run {
-                eprintln!("Full log: {}", cli.log_file.display());
+                let tail = tail_log_lines(&cli.log_file, 20);
+                if !tail.is_empty() {
+                    eprintln!("\nRecent log output:");
+                    for line in tail {
+                        eprintln!("  {line}");
+                    }
+                }
+                eprintln!("\nFull log: {}", cli.display_log_path());
             }
             std::process::exit(1);
         }
@@ -2210,10 +3218,10 @@ fn main() {
                 None => println!("  Version:  {}", &nr[..nr.len().min(7)]),
             }
         }
-        println!("  Log:      {}", cli.log_file.display());
+        println!("  Log:      {}", cli.display_log_path());
     }
 
-    if matches!(cli.backend.as_str(), "docker" | "podman") {
+    if container_backend {
         println!();
         println!("Build environment disk usage:");
         if usage.is_empty() {
@@ -2223,17 +3231,23 @@ fn main() {
                 println!("  {u}");
             }
         }
-        println!("Keeping this container/volumes makes future updates ~100x faster.");
+        println!("The build container will now be shut down.");
+        if cli.backend == "podman"
+            && !cli.podman_was_running
+            && matches!(cli.host_os.as_str(), "macos" | "windows")
+        {
+            println!("Podman's background VM will also be stopped because it was not running when you started.");
+        }
+        println!("Keeping the cached volumes makes future updates ~100x faster.");
+        let mut delete_env = false;
         if !cli.yes && io::stdin().is_terminal() {
-            let keep = prompt_yes_no(
-                &format!("Keep the {} build environment for fast updates?", cli.backend),
-                true,
+            delete_env = prompt_yes_no(
+                &format!("Delete the {} build container and cached volumes?", cli.backend),
+                false,
             );
-            if !keep {
-                if let Some(ref r) = rpc {
-                    r.request_delete_env();
-                }
-            }
+        }
+        if let Some(ref r) = rpc {
+            r.write_post_exit_script(&cli, delete_env);
         }
     }
 }

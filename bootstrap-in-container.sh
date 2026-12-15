@@ -1,134 +1,83 @@
 #!/usr/bin/env bash
-# First-run in-container bash TUI that bootstraps and compiles the shared Rust
-# installer TUI (civ3r-installer-tui) into /work/bin/civ3r-installer-tui, then
-# execs into it.
+# First-run in-container bootstrapper that compiles the shared Rust installer
+# TUI (civ3r-installer-tui) into /work/bin/civ3r-installer-tui, then execs into
+# it. Uses a single-line progress bar (no hand-drawn full-screen ASCII boxes)
+# so terminal resizes never corrupt the screen before ratatui takes over.
 set -euo pipefail
 
 TUI_FLAKE="${CIV3R_TUI_FLAKE:-github:sirati/Civ3Renderer-installer-tui}"
-TUI_REPO_URL="${CIV3R_TUI_REPO_URL:-https://github.com/sirati/Civ3Renderer-installer-tui.git}"
 TUI_BRANCH="${CIV3R_TUI_BRANCH:-main}"
 TUI_BIN="/work/bin/civ3r-installer-tui"
 STATE_DIR="/work/state"
 JOBS="${CIV3R_JOBS:-}"
-LOG_FILE="/work/bootstrap-tui.log"
+if [ -d /host-logs ]; then
+  LOG_FILE="/host-logs/civ3r-bootstrap-tui.log"
+else
+  LOG_FILE="/work/bootstrap-tui.log"
+fi
+HOST_LOG_DISPLAY="${CIV3R_HOST_BOOTSTRAP_LOG:-$LOG_FILE}"
 
 export HOME="${HOME:-/work/home}"
 export CARGO_HOME="${CARGO_HOME:-/work/cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-/work/rustup}"
 mkdir -p "$HOME/.config/nix" "$CARGO_HOME" "$RUSTUP_HOME" /work/bin "$STATE_DIR"
+: > "$LOG_FILE" 2>/dev/null || true
 
-USE_TUI=0
-if [ -t 1 ] && [ -t 0 ] && [ "${CIV3R_NO_TUI:-0}" != "1" ]; then
-  USE_TUI=1
+USE_PROGRESS=0
+if [ -t 1 ] && [ "${CIV3R_NO_TUI:-0}" != "1" ]; then
+  USE_PROGRESS=1
 fi
-TUI_ACTIVE=0
+
 START_TS=$(date +%s)
-SPINNER=("|" "/" "-" "\\")
-SPIN_I=0
-STEPS=("Configure Nix flakes in container" "Fetch & compile Rust installer TUI" "Launch Rust installer TUI")
-STATUS=("pending" "pending" "pending")
-NOTE=("" "" "")
-ACT="Starting container bootstrap..."
-SUB_PCT=0
-LOGS=()
+LAST_ACT="Preparing Nix environment"
+LAST_PCT=0
 
-enter_tui() {
-  [ "$USE_TUI" = 1 ] || return 0
-  printf '\033[?1049h\033[?25l\033[2J\033[H'
-  TUI_ACTIVE=1
+fmt_dur() {
+  local s="$1"
+  printf '%02d:%02d' $((s / 60)) $((s % 60))
 }
-exit_tui() {
-  if [ "$TUI_ACTIVE" = 1 ]; then
-    printf '\033[0m\033[?25h\033[?1049l'
-    TUI_ACTIVE=0
+
+draw_progress() {
+  local pct="$1" msg="$2"
+  LAST_PCT="$pct"
+  LAST_ACT="$msg"
+  local el
+  el=$(fmt_dur $(( $(date +%s) - START_TS )))
+  if [ "$USE_PROGRESS" = 0 ]; then
+    printf '  [%3d%%] %s (%s)\n' "$pct" "$msg" "$el"
+    return 0
   fi
+  local width=22 filled empty bar
+  (( pct < 0 )) && pct=0
+  (( pct > 100 )) && pct=100
+  filled=$(( (pct * width + 50) / 100 ))
+  (( filled > width )) && filled=$width
+  empty=$((width - filled))
+  bar="$(printf '%*s' "$filled" '' | tr ' ' '#')$(printf '%*s' "$empty" '' | tr ' ' '-')"
+  # Truncate message to fit narrow terminals cleanly on a single line.
+  local max_msg=46
+  if (( ${#msg} > max_msg )); then
+    msg="${msg:0:$((max_msg - 3))}..."
+  fi
+  printf '\r\033[K  \033[36m[%s] %3d%%\033[0m  %-*s  \033[90m%s\033[0m' "$bar" "$pct" "$max_msg" "$msg" "$el"
 }
-trap exit_tui EXIT INT TERM
 
-render_tui() {
-  [ "$TUI_ACTIVE" = 1 ] || return 0
-  local cols=84 lines=24
-  if read -r lines cols < <(stty size 2>/dev/null); then
-    :
+finish_line() {
+  local ok="$1" msg="$2"
+  local el
+  el=$(fmt_dur $(( $(date +%s) - START_TS )))
+  if [ "$USE_PROGRESS" = 1 ]; then
+    printf '\r\033[K'
+  fi
+  if [ "$ok" = "1" ]; then
+    printf '  \033[32m[OK]\033[0m %s \033[90m(%s)\033[0m\n' "$msg" "$el"
   else
-    lines=24; cols=84
-  fi
-  [ -z "$cols" ] && cols=84
-  [ -z "$lines" ] && lines=24
-  (( cols < 64 )) && cols=64
-  (( lines < 18 )) && lines=18
-  local inner=$((cols - 4))
-  local top="+$(printf '%*s' $((cols - 2)) '' | tr ' ' '=')+"
-  local sep="+$(printf '%*s' $((cols - 2)) '' | tr ' ' '-')+"
-  SPIN_I=$(( (SPIN_I + 1) % 4 ))
-  local elapsed=$(( $(date +%s) - START_TS ))
-  local el_str
-  el_str=$(printf '%02d:%02d' $((elapsed / 60)) $((elapsed % 60)))
-
-  local filled=$(( (SUB_PCT * 30 + 50) / 100 ))
-  (( filled > 30 )) && filled=30
-  local empty=$((30 - filled))
-  local bar="[$(printf '%*s' "$filled" '' | tr ' ' '#')$(printf '%*s' "$empty" '' | tr ' ' '-')]"
-
-  printf '\033[H'
-  printf '\033[36m%s\033[0m\n' "$top"
-  printf '\033[1;37m| %-*s %s |\033[0m\n' $((inner - ${#el_str} - 1)) "Civ3Renderer - Bootstrapping Installer TUI" "$el_str"
-  printf '\033[36m%s\033[0m\n' "$top"
-  printf '\033[33m| %-*s |\033[0m\n' "$inner" "Progress: ${bar} ${SUB_PCT}%"
-  printf '\033[36m%s\033[0m\n' "$sep"
-  local i
-  for i in 0 1 2; do
-    local b="[  ]" c="90"
-    case "${STATUS[$i]}" in
-      running) b="[${SPINNER[$SPIN_I]}>]"; c="36" ;;
-      done) b="[OK]"; c="32" ;;
-      failed) b="[!!]"; c="31" ;;
-    esac
-    local txt="${b} $((i+1)). ${STEPS[$i]}${NOTE[$i]:+ (${NOTE[$i]})}"
-    printf '\033[%sm| %-*.*s |\033[0m\n' "$c" "$inner" "$inner" "$txt"
-  done
-  printf '\033[36m%s\033[0m\n' "$sep"
-  printf '\033[37m| %-*.*s |\033[0m\n' "$inner" "$inner" "Activity: ${ACT}"
-  printf '\033[36m%s\033[0m\n' "$sep"
-  local log_rows=$((lines - 13))
-  (( log_rows < 2 )) && log_rows=2
-  local total=${#LOGS[@]}
-  local start=$((total - log_rows))
-  (( start < 0 )) && start=0
-  local r
-  for (( r = 0; r < log_rows; r++ )); do
-    local idx=$((start + r))
-    if (( idx < total )); then
-      printf '\033[37m| %-*.*s |\033[0m\n' "$inner" "$inner" "> ${LOGS[$idx]}"
-    else
-      printf '| %-*s |\n' "$inner" ""
-    fi
-  done
-  printf '\033[36m%s\033[0m' "$top"
-}
-
-log_msg() {
-  local clean="${1//$'\r'/}"
-  printf '%s\n' "$clean" >> "$LOG_FILE" 2>/dev/null || true
-  LOGS+=("$clean")
-  if (( ${#LOGS[@]} > 80 )); then
-    LOGS=("${LOGS[@]: -80}")
-  fi
-  if [ "$TUI_ACTIVE" = 0 ]; then
-    printf '    %s\n' "$clean"
-  else
-    render_tui
+    printf '  \033[31m[!!]\033[0m %s \033[90m(%s)\033[0m\n' "$msg" "$el" >&2
   fi
 }
-
-enter_tui
 
 # Step 1: Configure Nix
-STATUS[0]="running"
-ACT="Enabling nix-command, flakes, and sandbox = false for container builds..."
-SUB_PCT=15
-render_tui
-
+draw_progress 5 "Configuring Nix flakes"
 mkdir -p /etc/nix
 if ! grep -q 'experimental-features' /etc/nix/nix.conf 2>/dev/null; then
   printf 'experimental-features = nix-command flakes\nsandbox = false\n' >> /etc/nix/nix.conf
@@ -136,17 +85,10 @@ fi
 if ! grep -q 'experimental-features' "$HOME/.config/nix/nix.conf" 2>/dev/null; then
   printf 'experimental-features = nix-command flakes\nsandbox = false\n' >> "$HOME/.config/nix/nix.conf"
 fi
-log_msg "$(nix --extra-experimental-features 'nix-command flakes' --option sandbox false --version)"
-STATUS[0]="done"
-NOTE[0]="ready"
-SUB_PCT=30
-render_tui
+nix --extra-experimental-features 'nix-command flakes' --option sandbox false --version >> "$LOG_FILE" 2>&1 || true
 
-# Step 2: Compile Rust installer TUI
-STATUS[1]="running"
-ACT="Building civ3r-installer-tui from ${TUI_FLAKE}/${TUI_BRANCH}..."
-SUB_PCT=45
-render_tui
+# Step 2: Build Rust installer TUI
+draw_progress 12 "Resolving installer TUI flake"
 
 NIX_JOB_ARGS=()
 if [ -n "$JOBS" ]; then
@@ -158,6 +100,9 @@ fetch_total=0
 fetch_done=0
 build_total=0
 build_done=0
+nix_rc=0
+
+set +e
 while IFS= read -r line; do
   clean="${line//$'\r'/}"
   printf '%s\n' "$clean" >> "$LOG_FILE" 2>/dev/null || true
@@ -167,47 +112,41 @@ while IFS= read -r line; do
   fi
   if [[ "$clean" =~ these[[:space:]]+([0-9]+)[[:space:]]+paths[[:space:]]+will[[:space:]]+be[[:space:]]+fetched ]]; then
     fetch_total="${BASH_REMATCH[1]}"
-    ACT="Downloading ${fetch_total} Nix packages..."
-    SUB_PCT=35
-    log_msg "Downloading ${fetch_total} packages..."
+    draw_progress 15 "Downloading ${fetch_total} packages"
   elif [[ "$clean" =~ these[[:space:]]+([0-9]+)[[:space:]]+derivations[[:space:]]+will[[:space:]]+be[[:space:]]+built ]]; then
     build_total="${BASH_REMATCH[1]}"
-    log_msg "Building ${build_total} package(s)..."
+    draw_progress 72 "Compiling ${build_total} package(s)"
   elif [[ "$clean" =~ copying[[:space:]]+path[[:space:]]+\'/nix/store/[0-9a-z]+-([^\']+)\' ]]; then
     pkg="${BASH_REMATCH[1]}"
     fetch_done=$((fetch_done + 1))
     if (( fetch_total > 0 )); then
-      SUB_PCT=$(( 35 + (fetch_done * 40) / fetch_total ))
-      (( SUB_PCT > 75 )) && SUB_PCT=75
-      ACT="Downloading (${fetch_done}/${fetch_total}): ${pkg}"
+      pct=$(( 15 + (fetch_done * 55) / fetch_total ))
+      (( pct > 70 )) && pct=70
+      draw_progress "$pct" "Downloading (${fetch_done}/${fetch_total}): ${pkg}"
     else
-      (( SUB_PCT < 75 )) && SUB_PCT=$((SUB_PCT + 2))
-      ACT="Downloading: ${pkg}"
+      pct=$(( LAST_PCT < 70 ? LAST_PCT + 2 : 70 ))
+      draw_progress "$pct" "Downloading: ${pkg}"
     fi
-    log_msg "Fetching ${pkg}"
   elif [[ "$clean" =~ building[[:space:]]+\'/nix/store/[0-9a-z]+-([^\']+)\.drv\' ]]; then
     pkg="${BASH_REMATCH[1]}"
     build_done=$((build_done + 1))
     if (( build_total > 0 )); then
-      SUB_PCT=$(( 75 + (build_done * 18) / build_total ))
-      (( SUB_PCT > 93 )) && SUB_PCT=93
-      ACT="Compiling (${build_done}/${build_total}): ${pkg}"
+      pct=$(( 72 + (build_done * 23) / build_total ))
+      (( pct > 95 )) && pct=95
+      draw_progress "$pct" "Compiling (${build_done}/${build_total}): ${pkg}"
     else
-      SUB_PCT=85
-      ACT="Compiling: ${pkg}"
+      draw_progress 85 "Compiling: ${pkg}"
     fi
-    log_msg "Compiling ${pkg}"
-  elif [[ "$clean" == *"error:"* ]] || [[ "$clean" == *"warning:"* ]]; then
-    log_msg "$clean"
   fi
 done < <(nix --extra-experimental-features 'nix-command flakes' --option sandbox false \
   "${NIX_JOB_ARGS[@]}" \
   build --no-link --print-out-paths "${TUI_FLAKE}/${TUI_BRANCH}" 2>&1)
+nix_rc=${PIPESTATUS[0]:-0}
+set -e
 
-if [ -z "$out_path" ] || [ ! -x "$out_path/bin/civ3r-installer-tui" ]; then
-  STATUS[1]="failed"
-  ACT="Failed to build civ3r-installer-tui (see $LOG_FILE)"
-  render_tui
+if [ "$nix_rc" -ne 0 ] || [ -z "$out_path" ] || [ ! -x "$out_path/bin/civ3r-installer-tui" ]; then
+  finish_line 0 "Failed to build civ3r-installer-tui (see $HOST_LOG_DISPLAY)"
+  tail -n 20 "$LOG_FILE" | sed 's/^/    /' >&2 || true
   exit 1
 fi
 
@@ -223,13 +162,5 @@ if [[ "$meta" =~ \"revision\"[[:space:]]*:[[:space:]]*\"([0-9a-f]+)\" ]]; then
 fi
 [ -n "$rev" ] && printf '%s\n' "$rev" > "$STATE_DIR/tui-rev"
 
-STATUS[1]="done"
-NOTE[1]="${rev:0:7}"
-SUB_PCT=95
-STATUS[2]="running"
-ACT="Handing off to Rust installer TUI..."
-render_tui
-sleep 0.15
-
-exit_tui
+finish_line 1 "Installer TUI ready${rev:+ (${rev:0:7})}"
 exec "$TUI_BIN" --skip-self-update "$@"

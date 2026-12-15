@@ -16,12 +16,12 @@
           pkgs = import nixpkgs { inherit system; };
         in
         {
-          default = pkgs.runCommandCC "civ3r-installer-tui" {
-            nativeBuildInputs = [ pkgs.rustc ];
-          } ''
-            mkdir -p "$out/bin"
-            rustc --edition 2024 -O ${./src/main.rs} -o "$out/bin/civ3r-installer-tui"
-          '';
+          default = pkgs.rustPlatform.buildRustPackage {
+            pname = "civ3r-installer-tui";
+            version = "0.1.0";
+            src = ./.;
+            cargoLock.lockFile = ./Cargo.lock;
+          };
         });
 
       apps = forAllSystems (system: {
