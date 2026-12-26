@@ -102,8 +102,21 @@ build_total=0
 build_done=0
 nix_rc=0
 
+tui_flake_ref() {
+  case "$1" in
+    github:*/*/*|gitlab:*/*/*|sourcehut:*/*/*) printf '%s' "$1" ;;
+    github:*/*|gitlab:*/*|sourcehut:*/*) printf '%s/%s' "$1" "$2" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+TUI_FLAKE_REF=$(tui_flake_ref "$TUI_FLAKE" "$TUI_BRANCH")
+
 set +e
-while IFS= read -r line; do
+exec 3< <(nix --extra-experimental-features 'nix-command flakes' --option sandbox false \
+  "${NIX_JOB_ARGS[@]}" \
+  build --no-link --print-out-paths "$TUI_FLAKE_REF" 2>&1)
+nix_pid=$!
+while IFS= read -r line <&3; do
   clean="${line//$'\r'/}"
   printf '%s\n' "$clean" >> "$LOG_FILE" 2>/dev/null || true
   if [[ "$clean" == /nix/store/* ]]; then
@@ -112,41 +125,54 @@ while IFS= read -r line; do
   fi
   if [[ "$clean" =~ these[[:space:]]+([0-9]+)[[:space:]]+paths[[:space:]]+will[[:space:]]+be[[:space:]]+fetched ]]; then
     fetch_total="${BASH_REMATCH[1]}"
-    draw_progress 15 "Downloading ${fetch_total} packages"
+    fetch_done=0
+    pct=$(( LAST_PCT < 15 ? 15 : LAST_PCT ))
+    draw_progress "$pct" "Downloading ${fetch_total} packages"
   elif [[ "$clean" =~ these[[:space:]]+([0-9]+)[[:space:]]+derivations[[:space:]]+will[[:space:]]+be[[:space:]]+built ]]; then
     build_total="${BASH_REMATCH[1]}"
-    draw_progress 72 "Compiling ${build_total} package(s)"
+    build_done=0
+    if (( fetch_total == 0 )); then
+      pct=$(( LAST_PCT < 72 ? 72 : LAST_PCT ))
+      draw_progress "$pct" "Compiling ${build_total} package(s)"
+    fi
   elif [[ "$clean" =~ copying[[:space:]]+path[[:space:]]+\'/nix/store/[0-9a-z]+-([^\']+)\' ]]; then
     pkg="${BASH_REMATCH[1]}"
-    fetch_done=$((fetch_done + 1))
     if (( fetch_total > 0 )); then
+      fetch_done=$((fetch_done + 1))
+      (( fetch_done > fetch_total )) && fetch_done=$fetch_total
       pct=$(( 15 + (fetch_done * 55) / fetch_total ))
       (( pct > 70 )) && pct=70
+      (( pct < LAST_PCT )) && pct=$LAST_PCT
       draw_progress "$pct" "Downloading (${fetch_done}/${fetch_total}): ${pkg}"
     else
-      pct=$(( LAST_PCT < 70 ? LAST_PCT + 2 : 70 ))
+      pct=$(( LAST_PCT < 14 ? LAST_PCT + 1 : LAST_PCT ))
       draw_progress "$pct" "Downloading: ${pkg}"
     fi
   elif [[ "$clean" =~ building[[:space:]]+\'/nix/store/[0-9a-z]+-([^\']+)\.drv\' ]]; then
     pkg="${BASH_REMATCH[1]}"
     build_done=$((build_done + 1))
     if (( build_total > 0 )); then
+      (( build_done > build_total )) && build_done=$build_total
       pct=$(( 72 + (build_done * 23) / build_total ))
       (( pct > 95 )) && pct=95
+      (( pct < LAST_PCT )) && pct=$LAST_PCT
       draw_progress "$pct" "Compiling (${build_done}/${build_total}): ${pkg}"
     else
-      draw_progress 85 "Compiling: ${pkg}"
+      pct=$(( LAST_PCT < 85 ? 85 : LAST_PCT ))
+      draw_progress "$pct" "Compiling: ${pkg}"
     fi
   fi
-done < <(nix --extra-experimental-features 'nix-command flakes' --option sandbox false \
-  "${NIX_JOB_ARGS[@]}" \
-  build --no-link --print-out-paths "${TUI_FLAKE}/${TUI_BRANCH}" 2>&1)
-nix_rc=${PIPESTATUS[0]:-0}
+done
+exec 3<&-
+wait "$nix_pid"
+nix_rc=$?
 set -e
 
 if [ "$nix_rc" -ne 0 ] || [ -z "$out_path" ] || [ ! -x "$out_path/bin/civ3r-installer-tui" ]; then
   finish_line 0 "Failed to build civ3r-installer-tui (see $HOST_LOG_DISPLAY)"
-  tail -n 20 "$LOG_FILE" | sed 's/^/    /' >&2 || true
+  while IFS= read -r err_line; do
+    printf '    %s\n' "$err_line" >&2
+  done < <(tail -n 20 "$LOG_FILE" 2>/dev/null || true)
   exit 1
 fi
 
@@ -155,7 +181,7 @@ chmod 0755 "${TUI_BIN}.new"
 mv -f "${TUI_BIN}.new" "$TUI_BIN"
 
 meta=$(nix --extra-experimental-features 'nix-command flakes' --option sandbox false \
-  flake metadata --json "${TUI_FLAKE}/${TUI_BRANCH}" 2>/dev/null || true)
+  flake metadata --json "$TUI_FLAKE_REF" 2>/dev/null || true)
 rev=""
 if [[ "$meta" =~ \"revision\"[[:space:]]*:[[:space:]]*\"([0-9a-f]+)\" ]]; then
   rev="${BASH_REMATCH[1]}"

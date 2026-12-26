@@ -81,6 +81,7 @@ struct Cli {
     podman_was_running: bool,
     repo_url: String,
     branch: String,
+    tui_flake: String,
     tui_branch: String,
     repo_dir: PathBuf,
     state_dir: PathBuf,
@@ -128,6 +129,145 @@ struct MacosToolPlan {
     install_rust: bool,
 }
 
+fn strip_utf8_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
+fn short_rev(rev: &str) -> &str {
+    let mut end = 0;
+    for (idx, ch) in rev.char_indices().take(7) {
+        end = idx + ch.len_utf8();
+    }
+    &rev[..end]
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn write_windows_utf8_bom(path: &Path, content: &str) -> io::Result<()> {
+    let mut bytes = Vec::with_capacity(3 + content.len());
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(content.as_bytes());
+    fs::write(path, bytes)
+}
+
+fn expand_local_tilde(raw: &str) -> PathBuf {
+    if raw == "~" {
+        if let Ok(h) = env::var("HOME") {
+            return PathBuf::from(h);
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(h) = env::var("HOME") {
+            return PathBuf::from(h).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn validate_civ3_dir_local(raw: &str) -> bool {
+    let p = expand_local_tilde(raw);
+    p.join("Conquests").join("Civ3Conquests.exe").is_file()
+        || p.join("Civ3Conquests.exe").is_file()
+}
+
+fn detect_local_has_dpkg() -> bool {
+    Command::new("sh")
+        .args(["-c", "command -v dpkg >/dev/null 2>&1"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn tui_flake_ref(flake: &str, branch: &str) -> String {
+    if flake.starts_with("github:")
+        || flake.starts_with("gitlab:")
+        || flake.starts_with("sourcehut:")
+    {
+        let parts: Vec<&str> = flake.split('/').collect();
+        if parts.len() == 2 && !branch.is_empty() {
+            return format!("{flake}/{branch}");
+        }
+    }
+    flake.to_string()
+}
+
+fn ssh_known_hosts_path(cli: &Cli) -> PathBuf {
+    let _ = fs::create_dir_all(&cli.state_dir);
+    cli.state_dir.join("known_hosts")
+}
+
+fn add_ssh_common_args(
+    cmd: &mut Command,
+    cli: &Cli,
+    port: &str,
+    key: &str,
+    is_scp: bool,
+    extra_opts: &[&str],
+) {
+    let kh = ssh_known_hosts_path(cli);
+    cmd.args(["-o", "StrictHostKeyChecking=accept-new"]);
+    cmd.args(["-o", &format!("UserKnownHostsFile={}", kh.display())]);
+    for opt in extra_opts {
+        cmd.args(["-o", opt]);
+    }
+    cmd.args([if is_scp { "-P" } else { "-p" }, port]);
+    if !key.is_empty() {
+        cmd.args(["-i", key]);
+    }
+}
+
+/// Shared shell snippet generating a working `play-civ3.sh` launcher wrapper inside
+/// a compiled macOS bundle directory (`$OUT_DIR`), resolving both the `Conquests`
+/// subdirectory and Wine automatically.
+const MACOS_PLAY_WRAPPER_SNIPPET: &str = r#"cat > "$OUT_DIR/play-civ3.sh" <<'WRAP'
+#!/usr/bin/env bash
+set -euo pipefail
+DIST_DIR=$(cd "$(dirname "$0")" && pwd -P)
+if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+  echo "Usage: $0 \"/path/to/Civilization III Complete\" [extra civ3-play-macos flags...]"
+  exit 0
+fi
+GAME_IN="$1"
+shift
+if [ -f "$GAME_IN/Conquests/Civ3Conquests.exe" ]; then
+  CONQ="$GAME_IN/Conquests"
+elif [ -f "$GAME_IN/Civ3Conquests.exe" ]; then
+  CONQ="$GAME_IN"
+else
+  echo "play-civ3.sh: Civ3Conquests.exe not found in '$GAME_IN' or '$GAME_IN/Conquests'" >&2
+  exit 1
+fi
+WINE_BIN="${CIV3R_WINE:-}"
+if [ -n "$WINE_BIN" ] && [ -x "$WINE_BIN/bin/wine" ]; then
+  WINE_BIN="$WINE_BIN/bin/wine"
+fi
+if [ -z "$WINE_BIN" ]; then
+  for c in \
+    "$(command -v wine 2>/dev/null || true)" \
+    "/Applications/Wine Stable.app/Contents/Resources/wine/bin/wine" \
+    "/Applications/Wine Devel.app/Contents/Resources/wine/bin/wine" \
+    "/opt/homebrew/bin/wine" \
+    "/usr/local/bin/wine"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then WINE_BIN="$c"; break; fi
+  done
+fi
+[ -n "$WINE_BIN" ] || { echo "play-civ3.sh: Wine not found. Install Wine Stable or set CIV3R_WINE=/path/to/wine." >&2; exit 1; }
+export CIV3R_BRIDGE="$DIST_DIR/bin/IFC23.dll"
+export CIV3R_NATIVE_DIR="$DIST_DIR/native"
+[ -f "$DIST_DIR/bin/sound.dll" ] && export CIV3R_SOUND_DLL="$DIST_DIR/bin/sound.dll"
+[ -f "$DIST_DIR/bin/steam_api.dll" ] && export CIV3R_STEAM_API_DLL="$DIST_DIR/bin/steam_api.dll"
+[ -d "$DIST_DIR/directplay" ] && export CIV3R_DIRECTPLAY_DIR="$DIST_DIR/directplay"
+export WGPU_BACKEND="${WGPU_BACKEND:-metal}"
+exec "$DIST_DIR/bin/civ3-play-macos" --in-process --game "$CONQ" --wine "$WINE_BIN" "$@"
+WRAP
+chmod 0755 "$OUT_DIR/play-civ3.sh"
+"#;
+
 // ---------------------------------------------------------------------------
 // Host RPC client (executes commands on the outer host via /host-rpc pipe dir)
 // ---------------------------------------------------------------------------
@@ -158,14 +298,22 @@ impl HostRpc {
         let id = RPC_SEQ.fetch_add(1, Ordering::SeqCst);
         let ext = if self.host_os == "windows" { "ps1" } else { "sh" };
         let req_script = self.dir.join(format!("req-{id}.{ext}"));
+        let req_ready_tmp = self.dir.join(format!("req-{id}.ready.tmp"));
         let req_ready = self.dir.join(format!("req-{id}.ready"));
         let res_out = self.dir.join(format!("res-{id}.out"));
         let res_rc = self.dir.join(format!("res-{id}.rc"));
         let res_done = self.dir.join(format!("res-{id}.done"));
 
-        fs::write(&req_script, script).map_err(|e| format!("host rpc write failed: {e}"))?;
-        fs::write(&req_ready, format!("{id}\n"))
+        if self.host_os == "windows" {
+            write_windows_utf8_bom(&req_script, script)
+                .map_err(|e| format!("host rpc write failed: {e}"))?;
+        } else {
+            fs::write(&req_script, script).map_err(|e| format!("host rpc write failed: {e}"))?;
+        }
+        fs::write(&req_ready_tmp, format!("{id}\n"))
             .map_err(|e| format!("host rpc signal failed: {e}"))?;
+        fs::rename(&req_ready_tmp, &req_ready)
+            .map_err(|e| format!("host rpc rename failed: {e}"))?;
 
         let deadline = Instant::now() + timeout;
         while !res_done.exists() {
@@ -175,7 +323,8 @@ impl HostRpc {
             thread::sleep(Duration::from_millis(40));
         }
 
-        let output = fs::read_to_string(&res_out).unwrap_or_default();
+        let raw_output = fs::read_to_string(&res_out).unwrap_or_default();
+        let output = strip_utf8_bom(&raw_output).to_string();
         let rc: i32 = fs::read_to_string(&res_rc)
             .unwrap_or_else(|_| "1".to_string())
             .trim()
@@ -216,7 +365,7 @@ impl HostRpc {
             } else {
                 body.push_str(&format!(
                     "Write-Host '  [..] Shutting down build container...' -ForegroundColor Cyan\n\
-                     & '{ctr}' stop -t 5 '{cn}' 2>$null | Out-Null\n\
+                     & '{ctr}' stop -t 2 '{cn}' 2>$null | Out-Null\n\
                      Write-Host '  [OK] Build container stopped' -ForegroundColor Green\n"
                 ));
             }
@@ -227,7 +376,7 @@ impl HostRpc {
                      Write-Host '  [OK] Podman VM stopped' -ForegroundColor Green\n"
                 );
             }
-            let _ = fs::write(self.dir.join("post-exit.ps1"), body);
+            let _ = write_windows_utf8_bom(&self.dir.join("post-exit.ps1"), &body);
         } else {
             let esc = |s: &str| s.replace('\'', "'\\''");
             let ctr = esc(&cli.backend);
@@ -245,7 +394,7 @@ impl HostRpc {
             } else {
                 body.push_str(&format!(
                     "printf '  \\033[36m[..]\\033[0m Shutting down build container...\\n'\n\
-                     '{ctr}' stop -t 5 '{cn}' >/dev/null 2>&1 || true\n\
+                     '{ctr}' stop -t 2 '{cn}' >/dev/null 2>&1 || true\n\
                      printf '  \\033[32m[OK]\\033[0m Build container stopped\\n'\n"
                 ));
             }
@@ -353,8 +502,8 @@ find "$REPO_DIR" -depth -delete 2>/dev/null || true
 find "$DLLS_DIR" -depth -delete 2>/dev/null || true
 mkdir -p "$REPO_DIR" "$DLLS_DIR"
 
-echo "==> Copying Civ3Renderer source and companion DLLs from container..."
-"$CTR" cp "${{CN}}:${{CREPO}}/." "$REPO_DIR/"
+echo "==> Copying Civ3Renderer source (excluding container target/dist) and companion DLLs..."
+"$CTR" exec "$CN" tar -C "$CREPO" --exclude=./target --exclude=./dist -cf - . | tar -C "$REPO_DIR" -xf -
 "$CTR" cp "${{CN}}:${{CDLLS}}/." "$DLLS_DIR/"
 
 export CIV3R_BRIDGE="$DLLS_DIR/bin/IFC23.dll"
@@ -382,9 +531,12 @@ for f in "$OUT_DIR/bin/civ3-play-macos" "$OUT_DIR/bin/civ3-app-macos" "$OUT_DIR/
   [ -f "$f" ] && /usr/bin/codesign --force -s - "$f"
 done
 
+{wrapper}
 echo "Built and signed macOS bundle at: $OUT_DIR"
 if [ -n "$GAME_DIR" ]; then
-  echo "Launch with: $OUT_DIR/bin/civ3-play-macos --in-process --game \"$GAME_DIR\""
+  echo "Launch with: \"$OUT_DIR/play-civ3.sh\" \"$GAME_DIR\""
+else
+  echo "Launch with: \"$OUT_DIR/play-civ3.sh\" \"/path/to/Civilization III Complete\""
 fi
 "#,
             jobs_env = jobs_env,
@@ -393,6 +545,7 @@ fi
             crepo = esc(container_repo),
             cdlls = esc(container_dlls_dir),
             gdir = esc(game_dir),
+            wrapper = MACOS_PLAY_WRAPPER_SNIPPET,
         );
         let (rc, out) = self.exec_with_timeout(&script, Duration::from_secs(3600))?;
         if rc != 0 {
@@ -421,12 +574,12 @@ foreach ($d in @("C:\Program Files (x86)\Steam", "C:\Program Files\Steam")) {
 }
 $libRoots = [System.Collections.Generic.List[string]]::new()
 foreach ($sr in $steamRoots) {
-    if ($sr -and (Test-Path -LiteralPath $sr)) {
+    if ($sr -and [IO.Directory]::Exists($sr)) {
         $libRoots.Add($sr)
-        $vdf = Join-Path $sr "steamapps\libraryfolders.vdf"
-        if (Test-Path -LiteralPath $vdf) {
+        $vdf = [IO.Path]::Combine($sr, "steamapps", "libraryfolders.vdf")
+        if ([IO.File]::Exists($vdf)) {
             try {
-                foreach ($line in Get-Content -LiteralPath $vdf -ErrorAction SilentlyContinue) {
+                foreach ($line in [IO.File]::ReadLines($vdf)) {
                     if ($line -match '"path"\s+"([^"]+)"') {
                         $libRoots.Add(($Matches[1] -replace '\\\\', '\'))
                     }
@@ -436,7 +589,7 @@ foreach ($sr in $steamRoots) {
     }
 }
 foreach ($lr in $libRoots) {
-    $candidates.Add((Join-Path $lr "steamapps\common\Sid Meier's Civilization III Complete"))
+    $candidates.Add([IO.Path]::Combine($lr, "steamapps", "common", "Sid Meier's Civilization III Complete"))
 }
 foreach ($d in @(
     "C:\GOG Games\Civilization III Complete",
@@ -451,14 +604,16 @@ foreach ($d in @(
 }
 $seen = @{}
 foreach ($c in $candidates) {
-    if (-not $c) { continue }
+    if ([string]::IsNullOrWhiteSpace($c)) { continue }
     $key = $c.TrimEnd('\').ToLowerInvariant()
     if ($seen.ContainsKey($key)) { continue }
     $seen[$key] = $true
-    if ((Test-Path -LiteralPath (Join-Path $c "Conquests\Civ3Conquests.exe")) -or
-        (Test-Path -LiteralPath (Join-Path $c "Civ3Conquests.exe"))) {
-        Write-Output $c
-    }
+    try {
+        if ([IO.File]::Exists([IO.Path]::Combine($c, "Conquests", "Civ3Conquests.exe")) -or
+            [IO.File]::Exists([IO.Path]::Combine($c, "Civ3Conquests.exe"))) {
+            Write-Output $c
+        }
+    } catch {}
 }
 "#
         } else if self.host_os == "macos" {
@@ -561,14 +716,15 @@ done
             let escaped = path.replace('\'', "''");
             format!(
                 "$p = '{escaped}'\n\
-                 if (Test-Path -LiteralPath (Join-Path $p 'Conquests\\Civ3Conquests.exe')) {{ Write-Output 'OK'; exit 0 }}\n\
-                 if (Test-Path -LiteralPath (Join-Path $p 'Civ3Conquests.exe')) {{ Write-Output 'OK'; exit 0 }}\n\
+                 if ([IO.File]::Exists([IO.Path]::Combine($p, 'Conquests', 'Civ3Conquests.exe'))) {{ Write-Output 'OK'; exit 0 }}\n\
+                 if ([IO.File]::Exists([IO.Path]::Combine($p, 'Civ3Conquests.exe'))) {{ Write-Output 'OK'; exit 0 }}\n\
                  exit 1\n"
             )
         } else {
             let escaped = path.replace('\'', "'\\''");
             format!(
                 "p='{escaped}'\n\
+                 case \"$p\" in '~') p=\"$HOME\" ;; '~/'*) p=\"$HOME/${{p#\\~/}}\" ;; esac\n\
                  if [ -f \"$p/Conquests/Civ3Conquests.exe\" ] || [ -f \"$p/Civ3Conquests.exe\" ]; then echo OK; exit 0; fi\n\
                  exit 1\n"
             )
@@ -668,6 +824,7 @@ done
         artifact_kind: &str,
         install_deb: bool,
         has_admin: bool,
+        game_dir: &str,
     ) -> Result<String, String> {
         let esc = |s: &str| s.replace('\'', "'\\''");
         let script = format!(
@@ -676,6 +833,7 @@ done
              CN='{cn}'\n\
              ART='{art}'\n\
              KIND='{kind}'\n\
+             GDIR='{gdir}'\n\
              OUT=\"${{CIV3R_HOST_OUT_DIR:-$PWD/dist}}\"\n\
              mkdir -p \"$OUT\"\n\
              if [ \"$KIND\" = 'linux-deb' ]; then\n\
@@ -683,19 +841,30 @@ done
                \"$CTR\" cp \"${{CN}}:${{ART}}\" \"$OUT/$NAME\"\n\
                echo \"Copied Debian package to: $OUT/$NAME\"\n\
                if [ '{inst_deb}' = '1' ] && [ '{admin}' = '1' ]; then\n\
-                 if command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y \"$OUT/$NAME\";\n\
-                 elif command -v dpkg >/dev/null 2>&1; then sudo dpkg -i \"$OUT/$NAME\"; fi\n\
+                 if sudo -n true 2>/dev/null; then\n\
+                   if command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y \"$OUT/$NAME\";\n\
+                   elif command -v dpkg >/dev/null 2>&1; then sudo dpkg -i \"$OUT/$NAME\"; fi\n\
+                 else\n\
+                   echo \"Install the package with: sudo apt install \\\"$OUT/$NAME\\\"\"\n\
+                 fi\n\
+               fi\n\
+               if [ -n \"$GDIR\" ]; then\n\
+                 echo \"Launch with: civ3renderer \\\"$GDIR\\\"\"\n\
                fi\n\
              else\n\
                SUB=$(basename \"$ART\")\n\
                mkdir -p \"$OUT/$SUB\"\n\
                \"$CTR\" cp \"${{CN}}:${{ART}}/.\" \"$OUT/$SUB/\"\n\
                echo \"Copied output bundle to: $OUT/$SUB\"\n\
+               if [ -n \"$GDIR\" ]; then\n\
+                 echo \"Game directory selected: $GDIR\"\n\
+               fi\n\
              fi\n",
             ctr = esc(ctr),
             cn = esc(container_name),
             art = esc(artifact_path),
             kind = esc(artifact_kind),
+            gdir = esc(game_dir),
             inst_deb = if install_deb { 1 } else { 0 },
             admin = if has_admin { 1 } else { 0 },
         );
@@ -794,8 +963,10 @@ impl Tui {
         if !self.use_tui || self.terminal.is_some() {
             return;
         }
+        let _ = enable_raw_mode();
         let mut stdout = io::stdout();
         if execute!(stdout, EnterAlternateScreen, Hide).is_err() {
+            let _ = disable_raw_mode();
             self.use_tui = false;
             return;
         }
@@ -807,6 +978,7 @@ impl Tui {
             }
             Err(_) => {
                 let _ = execute!(io::stdout(), Show, LeaveAlternateScreen);
+                let _ = disable_raw_mode();
                 self.use_tui = false;
             }
         }
@@ -816,6 +988,7 @@ impl Tui {
         if let Some(mut term) = self.terminal.take() {
             let _ = term.show_cursor();
             let _ = execute!(term.backend_mut(), Show, LeaveAlternateScreen);
+            let _ = disable_raw_mode();
         }
     }
 
@@ -1438,18 +1611,23 @@ fn parse_macos_probe(out: &str) -> (bool, bool, bool) {
     (xcode, rust, nix)
 }
 
-fn probe_remote_macos_tools(cli: &Cli, choices: &SavedChoices) -> (bool, bool, bool) {
+fn probe_remote_macos_tools(cli: &Cli, choices: &SavedChoices) -> Result<(bool, bool, bool), String> {
     let mut ssh = ssh_tool_cmd("ssh", cli.no_sandbox, choices.jobs);
-    ssh.args(["-p", &choices.ssh_port, "-o", "ConnectTimeout=10"]);
-    if !choices.ssh_key.is_empty() {
-        ssh.args(["-i", &choices.ssh_key]);
-    }
+    add_ssh_common_args(
+        &mut ssh,
+        cli,
+        &choices.ssh_port,
+        &choices.ssh_key,
+        false,
+        &["ConnectTimeout=10", "BatchMode=yes"],
+    );
     ssh.arg(&choices.ssh_target).arg(
         r#"export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; x=0; r=0; n=0; xcode-select -p >/dev/null 2>&1 && command -v codesign >/dev/null 2>&1 && command -v cc >/dev/null 2>&1 && x=1; (command -v cargo >/dev/null 2>&1 || [ -x "$HOME/.cargo/bin/cargo" ]) && r=1; (command -v nix >/dev/null 2>&1 || [ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]) && n=1; printf 'XCODE=%d\nRUST=%d\nNIX=%d\n' "$x" "$r" "$n""#,
     );
     match ssh.output() {
-        Ok(o) if o.status.success() => parse_macos_probe(&String::from_utf8_lossy(&o.stdout)),
-        _ => (false, false, false),
+        Ok(o) if o.status.success() => Ok(parse_macos_probe(&String::from_utf8_lossy(&o.stdout))),
+        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+        Err(e) => Err(format!("ssh spawn failed: {e}")),
     }
 }
 
@@ -1636,6 +1814,9 @@ fn run_streamed<F>(tui: &mut Tui, mut cmd: Command, mut on_line: F) -> Result<()
 where
     F: FnMut(&str, &mut Tui),
 {
+    if tui.use_tui {
+        cmd.stdin(Stdio::null());
+    }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
@@ -1827,8 +2008,8 @@ fn maybe_self_update(cli: &Cli, tui: &mut Tui, step_idx: usize, choices: &SavedC
     };
 
     if remote_rev.is_empty() || remote_rev == cur_rev {
-        let note = if cur_rev.len() >= 7 {
-            format!("current {}", &cur_rev[..7])
+        let note = if !cur_rev.is_empty() {
+            format!("current {}", short_rev(&cur_rev))
         } else {
             "up to date".to_string()
         };
@@ -1838,13 +2019,13 @@ fn maybe_self_update(cli: &Cli, tui: &mut Tui, step_idx: usize, choices: &SavedC
 
     tui.log(&format!(
         "Newer installer TUI available ({} -> {}); compiling update...",
-        if cur_rev.is_empty() { "unknown" } else { &cur_rev[..cur_rev.len().min(7)] },
-        &remote_rev[..remote_rev.len().min(7)]
+        if cur_rev.is_empty() { "unknown" } else { short_rev(&cur_rev) },
+        short_rev(&remote_rev)
     ));
     tui.activity = "Compiling updated installer TUI...".to_string();
     tui.render(true);
 
-    let flake_ref = format!("{DEFAULT_TUI_FLAKE}/{}", cli.tui_branch);
+    let flake_ref = tui_flake_ref(&cli.tui_flake, &cli.tui_branch);
     let mut cmd = nix_cmd(cli.no_sandbox, choices.jobs);
     cmd.args(["build", "--no-link", "--print-out-paths", &flake_ref]);
     let mut built_store_path = String::new();
@@ -1871,7 +2052,7 @@ fn maybe_self_update(cli: &Cli, tui: &mut Tui, step_idx: usize, choices: &SavedC
     let _ = fs::write(cli.state_dir.join("tui-rev"), format!("{remote_rev}\n"));
     save_choices(&cli.state_dir, choices);
 
-    tui.complete_step(step_idx, &format!("updated to {}", &remote_rev[..7]), false);
+    tui.complete_step(step_idx, &format!("updated to {}", short_rev(&remote_rev)), false);
     tui.exit();
 
     let mut reexec = Command::new(&cli.tui_bin);
@@ -1936,11 +2117,11 @@ fn prompt_macos_tool_plan(
     interactive: bool,
 ) -> MacosToolPlan {
     let mut plan = MacosToolPlan::default();
-    if choices.target_os != "macos" || cli.backend == "native" || cli.dry_run {
+    let is_remote = choices.install_location == "remote";
+    if choices.target_os != "macos" || (cli.backend == "native" && !is_remote) || cli.dry_run {
         return plan;
     }
 
-    let is_remote = choices.install_location == "remote";
     let target_label = if is_remote {
         format!("remote Mac ({})", choices.ssh_target)
     } else {
@@ -1948,7 +2129,17 @@ fn prompt_macos_tool_plan(
     };
 
     let (has_xcode, has_rust, has_nix) = if is_remote {
-        probe_remote_macos_tools(cli, choices)
+        match probe_remote_macos_tools(cli, choices) {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!(
+                    "Warning: could not probe tools on {} via SSH ({}); skipping automatic tool installation.",
+                    choices.ssh_target,
+                    if err.is_empty() { "connection failed" } else { &err }
+                );
+                return plan;
+            }
+        }
     } else if let Some(r) = rpc {
         r.probe_macos_tools()
     } else {
@@ -2016,7 +2207,7 @@ fn resolve_interactive_choices(
             };
             if let (Some(inst), Some(lat)) = (&installed_rev, &latest) {
                 if inst == lat {
-                    println!("Civ3Renderer is already up to date ({}).", &inst[..7]);
+                    println!("Civ3Renderer is already up to date ({}).", short_rev(inst));
                     std::process::exit(0);
                 }
             }
@@ -2186,9 +2377,16 @@ fn resolve_interactive_choices(
                 "macos" => "/Users/you/Games/Civilization III Complete",
                 _ => "/home/you/Games/Civilization III Complete",
             };
-            c.game_dir = read_line_prompt(&format!(
-                "Remote Civilization III (with C3X) directory (e.g. {example}): "
-            ));
+            loop {
+                let d = read_line_prompt(&format!(
+                    "Remote Civilization III (with C3X) directory (e.g. {example}): "
+                ));
+                if !d.is_empty() || c.target_os != "windows" {
+                    c.game_dir = d;
+                    break;
+                }
+                println!("A remote Windows Civilization III directory is required for SSH deployment.");
+            }
         }
     } else if cli.opt_game_dir.is_none() {
         let detected = match rpc {
@@ -2297,18 +2495,23 @@ fn resolve_interactive_choices(
                             break;
                         }
                     }
-                } else {
-                    c.game_dir = ans;
+                } else if validate_civ3_dir_local(&ans) {
+                    c.game_dir = expand_local_tilde(&ans).to_string_lossy().to_string();
                     break;
+                } else {
+                    println!("Civ3Conquests.exe was not found in '{ans}'. Try again.");
                 }
             }
         }
     }
 
-    // 4. Linux package format (check host dpkg via Host RPC when local)
+    // 4. Linux package format (check host dpkg via Host RPC or locally when native)
     if c.target_os == "linux" && cli.opt_format.is_none() {
         let host_has_dpkg = c.install_location == "remote"
-            || rpc.map(|r| r.detect_host_has_dpkg()).unwrap_or(true);
+            || match rpc {
+                Some(r) => r.detect_host_has_dpkg(),
+                None => detect_local_has_dpkg(),
+            };
         if host_has_dpkg {
             let f_idx = prompt_choice(
                 "Select Linux package format:",
@@ -2380,6 +2583,10 @@ fn parse_args() -> Result<Cli, String> {
             .unwrap_or(true),
         repo_url: DEFAULT_CIV3R_URL.to_string(),
         branch: "master".to_string(),
+        tui_flake: env::var("CIV3R_TUI_FLAKE")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_TUI_FLAKE.to_string()),
         tui_branch: "main".to_string(),
         repo_dir: PathBuf::from("/work/Civ3Renderer"),
         state_dir: PathBuf::from("/work/state"),
@@ -2515,13 +2722,21 @@ fn main() {
     let is_remote = choices.install_location == "remote";
     let fetch_game_via_ssh = !is_remote && !choices.source_ssh_target.is_empty() && !choices.source_ssh_dir.is_empty();
     let container_backend = matches!(cli.backend.as_str(), "podman" | "docker");
-    let macos_hybrid = choices.target_os == "macos" && container_backend;
+    let macos_hybrid = choices.target_os == "macos" && (container_backend || is_remote);
     let remote_macos = is_remote && choices.target_os == "macos";
     let local_macos_hybrid = !is_remote && macos_hybrid;
     let need_macos_tool_install =
         macos_hybrid && (macos_plan.install_xcode_clt || macos_plan.install_rust);
     let want_deb = choices.target_os == "linux" && choices.package_format == "deb";
     let local_container_handoff = !is_remote && !local_macos_hybrid && rpc.is_some() && container_backend;
+
+    // Ensure panics restore terminal raw mode and alternate screen cleanly.
+    let default_panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), Show, LeaveAlternateScreen);
+        default_panic(info);
+    }));
 
     let mut step_names = vec![
         "Check for newer installer TUI".to_string(),
@@ -2623,10 +2838,10 @@ fn main() {
                     choices.source_ssh_target, choices.source_ssh_port, choices.source_ssh_dir
                 ),
             );
-            let already_there = rpc
-                .as_ref()
-                .and_then(|r| r.validate_civ3_dir(&choices.game_dir).ok())
-                .unwrap_or(false);
+            let already_there = match rpc.as_ref() {
+                Some(r) => r.validate_civ3_dir(&choices.game_dir).unwrap_or(false),
+                None => validate_civ3_dir_local(&choices.game_dir),
+            };
             if cli.dry_run {
                 tui.log(&format!(
                     "[dry-run] Would copy {}:{} -> {}",
@@ -2641,40 +2856,49 @@ fn main() {
                 ));
                 tui.complete_step(idx, "already present", true);
             } else {
-                let stage_dir = PathBuf::from("/work/civ3-game-files");
-                let _ = fs::remove_dir_all(&stage_dir);
+                let stage_dir = if rpc.is_some() {
+                    cli.state_dir.join("civ3-game-files")
+                } else {
+                    expand_local_tilde(&choices.game_dir)
+                };
+                if rpc.is_some() {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                }
                 fs::create_dir_all(&stage_dir).map_err(|e| (idx, format!("mkdir failed: {e}")))?;
 
                 let mut scp = ssh_tool_cmd("scp", cli.no_sandbox, choices.jobs);
-                scp.args(["-r", "-P", &choices.source_ssh_port]);
-                if !choices.ssh_key.is_empty() {
-                    scp.args(["-i", &choices.ssh_key]);
-                }
-                scp.arg(format!("{}:{}/.", choices.source_ssh_target, choices.source_ssh_dir))
-                    .arg(&stage_dir);
+                scp.arg("-r");
+                add_ssh_common_args(&mut scp, &cli, &choices.source_ssh_port, &choices.ssh_key, true, &[]);
+                let remote_src = format!(
+                    "{}:{}",
+                    choices.source_ssh_target,
+                    shell_single_quote(&format!("{}/.", choices.source_ssh_dir))
+                );
+                scp.arg(remote_src).arg(&stage_dir);
                 run_streamed(&mut tui, scp, |line, t| t.log(line)).map_err(|e| (idx, e))?;
 
                 if let Some(ref r) = rpc {
+                    let stage_str = stage_dir.to_string_lossy();
                     let copy_res = if cli.host_os == "windows" {
-                        let esc_dst = choices.game_dir.replace('\'', "''");
-                        let esc_ctr = cli.backend.replace('\'', "''");
-                        let esc_cn = cli.container_name.replace('\'', "''");
+                        let esc_dst = ps_single_quote(&choices.game_dir);
+                        let esc_ctr = ps_single_quote(&cli.backend);
+                        let esc_src = ps_single_quote(&format!("{}:{stage_str}/.", cli.container_name));
                         r.exec(&format!(
                             "$ErrorActionPreference='Stop'\n\
-                             New-Item -ItemType Directory -Path '{esc_dst}' -Force | Out-Null\n\
-                             & '{esc_ctr}' cp '{esc_cn}:/work/civ3-game-files/.' '{esc_dst}'\n\
+                             New-Item -ItemType Directory -Path {esc_dst} -Force | Out-Null\n\
+                             & {esc_ctr} cp {esc_src} {esc_dst}\n\
                              if ($LASTEXITCODE -ne 0) {{ throw 'cp failed' }}\n"
                         ))
                     } else {
-                        let esc_dst = choices.game_dir.replace('\'', "'\\''");
-                        let esc_ctr = cli.backend.replace('\'', "'\\''");
-                        let esc_cn = cli.container_name.replace('\'', "'\\''");
+                        let esc_dst = shell_single_quote(&choices.game_dir);
+                        let esc_ctr = shell_single_quote(&cli.backend);
+                        let esc_src = shell_single_quote(&format!("{}:{stage_str}/.", cli.container_name));
                         r.exec(&format!(
                             "set -euo pipefail\n\
-                             DST='{esc_dst}'\n\
-                             case \"$DST\" in '~') DST=\"$HOME\" ;; '~/'*) DST=\"$HOME/${{DST#~/}}\" ;; esac\n\
+                             DST={esc_dst}\n\
+                             case \"$DST\" in '~') DST=\"$HOME\" ;; '~/'*) DST=\"$HOME/${{DST#\\~/}}\" ;; esac\n\
                              mkdir -p \"$DST\"\n\
-                             '{esc_ctr}' cp '{esc_cn}:/work/civ3-game-files/.' \"$DST/\"\n"
+                             {esc_ctr} cp {esc_src} \"$DST/\"\n"
                         ))
                     };
                     match copy_res {
@@ -2688,8 +2912,8 @@ fn main() {
                         }
                         Err(e) => return Err((idx, e)),
                     }
+                    let _ = fs::remove_dir_all(&stage_dir);
                 }
-                let _ = fs::remove_dir_all(&stage_dir);
                 tui.complete_step(idx, "copied via SSH", false);
             }
             idx += 1;
@@ -2823,10 +3047,7 @@ fn main() {
                     tui.complete_step(idx, "dry-run", false);
                 } else if remote_macos {
                     let mut cmd = ssh_tool_cmd("ssh", cli.no_sandbox, choices.jobs);
-                    cmd.args(["-p", &choices.ssh_port]);
-                    if !choices.ssh_key.is_empty() {
-                        cmd.args(["-i", &choices.ssh_key]);
-                    }
+                    add_ssh_common_args(&mut cmd, &cli, &choices.ssh_port, &choices.ssh_key, false, &[]);
                     let remote_setup = format!(
                         r#"set -euo pipefail
 if [ '{ix}' = '1' ] && ! xcode-select -p >/dev/null 2>&1; then
@@ -2835,9 +3056,10 @@ if [ '{ix}' = '1' ] && ! xcode-select -p >/dev/null 2>&1; then
   if ! xcode-select -p >/dev/null 2>&1; then
     label=$(softwareupdate -l 2>/dev/null | sed -nE 's/^\* Label: (Command Line Tools.*)/\1/p' | head -n 1 || true)
     if [ -n "$label" ]; then
-      softwareupdate -i "$label" --verbose || true
+      softwareupdate -i "$label" --verbose
     fi
   fi
+  xcode-select -p >/dev/null 2>&1 || {{ echo "Xcode Command Line Tools installation did not complete." >&2; exit 1; }}
 fi
 if [ '{ir}' = '1' ] && ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
@@ -2878,29 +3100,34 @@ fi
                     tui.complete_step(idx, "dry-run", false);
                 } else {
                     let mut ssh_mk = ssh_tool_cmd("ssh", cli.no_sandbox, choices.jobs);
-                    ssh_mk.args(["-p", &choices.ssh_port]);
-                    if !choices.ssh_key.is_empty() { ssh_mk.args(["-i", &choices.ssh_key]); }
+                    add_ssh_common_args(&mut ssh_mk, &cli, &choices.ssh_port, &choices.ssh_key, false, &[]);
                     ssh_mk.arg(&choices.ssh_target).arg("mkdir -p ~/Civ3Renderer-dlls");
                     run_streamed(&mut tui, ssh_mk, |line, t| t.log(line)).map_err(|e| (idx, e))?;
 
                     let mut scp = ssh_tool_cmd("scp", cli.no_sandbox, choices.jobs);
-                    scp.args(["-r", "-P", &choices.ssh_port]);
-                    if !choices.ssh_key.is_empty() { scp.args(["-i", &choices.ssh_key]); }
+                    scp.arg("-r");
+                    add_ssh_common_args(&mut scp, &cli, &choices.ssh_port, &choices.ssh_key, true, &[]);
                     scp.arg(format!("{dlls_dir}/."))
                         .arg(format!("{}:~/Civ3Renderer-dlls/", choices.ssh_target));
                     run_streamed(&mut tui, scp, |line, t| t.log(line)).map_err(|e| (idx, e))?;
 
                     let mut cmd = ssh_tool_cmd("ssh", cli.no_sandbox, choices.jobs);
-                    cmd.args(["-p", &choices.ssh_port]);
-                    if !choices.ssh_key.is_empty() { cmd.args(["-i", &choices.ssh_key]); }
+                    add_ssh_common_args(&mut cmd, &cli, &choices.ssh_port, &choices.ssh_key, false, &[]);
+                    let br_q = shell_single_quote(&cli.branch);
+                    let url_q = shell_single_quote(&cli.repo_url);
+                    let gdir_q = shell_single_quote(&choices.game_dir);
                     let remote_script = format!(
                         r#"set -euo pipefail
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 [ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+BR={br_q}
+URL={url_q}
+GAME_DIR={gdir_q}
+OUT_DIR="$HOME/Civ3Renderer/dist/macos"
 if [ -d ~/Civ3Renderer/.git ]; then
-  git -C ~/Civ3Renderer fetch origin {br} && git -C ~/Civ3Renderer checkout {br} && git -C ~/Civ3Renderer merge --ff-only origin/{br}
+  git -C ~/Civ3Renderer fetch origin "$BR" && git -C ~/Civ3Renderer checkout -B "$BR" "origin/$BR"
 else
-  git clone --branch {br} {url} ~/Civ3Renderer
+  git clone --branch "$BR" "$URL" ~/Civ3Renderer
 fi
 export CIV3R_BRIDGE="$HOME/Civ3Renderer-dlls/bin/IFC23.dll"
 export CIV3R_SOUND_DLL="$HOME/Civ3Renderer-dlls/bin/sound.dll"
@@ -2910,16 +3137,22 @@ export CIV3R_NATIVE_DLL="$HOME/Civ3Renderer-dlls/native/i386-windows/civ3r_nativ
 [ -f "$HOME/Civ3Renderer-dlls/civ3_shaders.spv" ] && export CIV3_PRECOMPILED_SPV="$HOME/Civ3Renderer-dlls/civ3_shaders.spv"
 cd ~/Civ3Renderer
 if command -v cargo >/dev/null 2>&1; then
-  bash ./tools/build-variant macos "$HOME/Civ3Renderer/dist/macos"
+  bash ./tools/build-variant macos "$OUT_DIR"
 else
-  nix --extra-experimental-features 'nix-command flakes' run .#build-macos -- "$HOME/Civ3Renderer/dist/macos"
+  nix --extra-experimental-features 'nix-command flakes' run .#build-macos -- "$OUT_DIR"
 fi
-for f in "$HOME/Civ3Renderer/dist/macos/bin/civ3-play-macos" "$HOME/Civ3Renderer/dist/macos/bin/civ3-app-macos" "$HOME/Civ3Renderer/dist/macos/native/aarch64-unix/civ3r_native.so" "$HOME/Civ3Renderer/dist/macos/native/x86_64-unix/civ3r_native.so"; do
+for f in "$OUT_DIR/bin/civ3-play-macos" "$OUT_DIR/bin/civ3-app-macos" "$OUT_DIR/native/aarch64-unix/civ3r_native.so" "$OUT_DIR/native/x86_64-unix/civ3r_native.so"; do
   [ -f "$f" ] && /usr/bin/codesign --force -s - "$f"
 done
+{wrapper}
+if [ -n "$GAME_DIR" ]; then
+  echo "Launch on remote Mac with: \"$OUT_DIR/play-civ3.sh\" \"$GAME_DIR\""
+fi
 "#,
-                        br = cli.branch,
-                        url = cli.repo_url,
+                        br_q = br_q,
+                        url_q = url_q,
+                        gdir_q = gdir_q,
+                        wrapper = MACOS_PLAY_WRAPPER_SNIPPET,
                     );
                     cmd.arg(&choices.ssh_target).arg(remote_script);
                     run_streamed(&mut tui, cmd, |line, t| t.log(line)).map_err(|e| (idx, e))?;
@@ -2981,13 +3214,17 @@ done
                 }
                 tui.complete_step(idx, "dry-run", false);
             } else {
-                let use_saved = cli.saved_build_prog.as_ref().filter(|p| {
-                    p.exists()
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|n| n.ends_with(&expected_prog_tag))
-                            .unwrap_or(false)
-                });
+                let use_saved = if cli.repo_url == DEFAULT_CIV3R_URL && cli.branch == "master" {
+                    cli.saved_build_prog.as_ref().filter(|p| {
+                        p.exists()
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|n| n.ends_with(&expected_prog_tag))
+                                .unwrap_or(false)
+                    })
+                } else {
+                    None
+                };
                 let mut cmd = if let Some(prog) = use_saved {
                     tui.log(&format!("Using pre-evaluated build program: {}", prog.display()));
                     let mut c = Command::new(prog);
@@ -3070,8 +3307,19 @@ done
                     thread::sleep(Duration::from_millis(120));
                     tui.complete_step(idx, "dry-run", false);
                 } else if choices.target_os == "windows" {
+                    let kh = ssh_known_hosts_path(&cli);
                     let mut cmd = nix_cmd(cli.no_sandbox, choices.jobs);
-                    cmd.args(["run", ".#deploy-windows", "--", "--port", &choices.ssh_port]);
+                    cmd.args([
+                        "run",
+                        ".#deploy-windows",
+                        "--",
+                        "--port",
+                        &choices.ssh_port,
+                        "--ssh-opt",
+                        "StrictHostKeyChecking=accept-new",
+                        "--ssh-opt",
+                        &format!("UserKnownHostsFile={}", kh.display()),
+                    ]);
                     if !choices.ssh_key.is_empty() {
                         cmd.args(["--identity", &choices.ssh_key]);
                     }
@@ -3083,30 +3331,28 @@ done
                 } else if choices.target_os == "linux" {
                     if want_deb {
                         let mut scp = ssh_tool_cmd("scp", cli.no_sandbox, choices.jobs);
-                        scp.args(["-P", &choices.ssh_port]);
-                        if !choices.ssh_key.is_empty() { scp.args(["-i", &choices.ssh_key]); }
+                        add_ssh_common_args(&mut scp, &cli, &choices.ssh_port, &choices.ssh_key, true, &[]);
                         scp.arg(&artifact_path)
                             .arg(format!("{}:/tmp/civ3renderer_0.1.0_amd64.deb", choices.ssh_target));
                         run_streamed(&mut tui, scp, |line, t| t.log(line)).map_err(|e| (idx, e))?;
 
                         if choices.install_deb {
                             let mut ssh = ssh_tool_cmd("ssh", cli.no_sandbox, choices.jobs);
-                            ssh.args(["-t", "-p", &choices.ssh_port]);
-                            if !choices.ssh_key.is_empty() { ssh.args(["-i", &choices.ssh_key]); }
+                            ssh.arg("-t");
+                            add_ssh_common_args(&mut ssh, &cli, &choices.ssh_port, &choices.ssh_key, false, &[]);
                             ssh.arg(&choices.ssh_target)
                                 .arg("sudo apt-get install -y /tmp/civ3renderer_0.1.0_amd64.deb || sudo dpkg -i /tmp/civ3renderer_0.1.0_amd64.deb");
                             run_streamed(&mut tui, ssh, |line, t| t.log(line)).map_err(|e| (idx, e))?;
                         }
                     } else {
                         let mut ssh_mk = ssh_tool_cmd("ssh", cli.no_sandbox, choices.jobs);
-                        ssh_mk.args(["-p", &choices.ssh_port]);
-                        if !choices.ssh_key.is_empty() { ssh_mk.args(["-i", &choices.ssh_key]); }
+                        add_ssh_common_args(&mut ssh_mk, &cli, &choices.ssh_port, &choices.ssh_key, false, &[]);
                         ssh_mk.arg(&choices.ssh_target).arg("mkdir -p ~/civ3renderer-dist");
                         run_streamed(&mut tui, ssh_mk, |line, t| t.log(line)).map_err(|e| (idx, e))?;
 
                         let mut scp = ssh_tool_cmd("scp", cli.no_sandbox, choices.jobs);
-                        scp.args(["-r", "-P", &choices.ssh_port]);
-                        if !choices.ssh_key.is_empty() { scp.args(["-i", &choices.ssh_key]); }
+                        scp.arg("-r");
+                        add_ssh_common_args(&mut scp, &cli, &choices.ssh_port, &choices.ssh_key, true, &[]);
                         scp.arg(&artifact_path)
                             .arg(format!("{}:~/civ3renderer-dist/", choices.ssh_target));
                         run_streamed(&mut tui, scp, |line, t| t.log(line)).map_err(|e| (idx, e))?;
@@ -3143,6 +3389,7 @@ done
                             &artifact_kind,
                             choices.install_deb,
                             cli.has_admin,
+                            &choices.game_dir,
                         )
                         .map_err(|e| (idx, e))?
                     };
@@ -3260,5 +3507,119 @@ done
         if let Some(ref r) = rpc {
             r.write_post_exit_script(&cli, delete_env);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_utf8_bom_only_when_present() {
+        assert_eq!(
+            strip_utf8_bom("\u{feff}C:\\Games\\Civilization III Complete"),
+            "C:\\Games\\Civilization III Complete"
+        );
+        assert_eq!(strip_utf8_bom("plain"), "plain");
+        assert_eq!(strip_utf8_bom(""), "");
+    }
+
+    #[test]
+    fn short_rev_handles_short_and_long_shas() {
+        assert_eq!(short_rev(""), "");
+        assert_eq!(short_rev("abc"), "abc");
+        assert_eq!(short_rev("1234567"), "1234567");
+        assert_eq!(short_rev("f17d47c9d67a5aed367d94f61dc03c7fab7de870"), "f17d47c");
+    }
+
+    #[test]
+    fn quoting_helpers_escape_single_quotes() {
+        assert_eq!(shell_single_quote("Sid Meier's Civ"), "'Sid Meier'\\''s Civ'");
+        assert_eq!(ps_single_quote("Sid Meier's Civ"), "'Sid Meier''s Civ'");
+    }
+
+    #[test]
+    fn tui_flake_ref_appends_branch_only_for_forge_refs() {
+        assert_eq!(
+            tui_flake_ref("github:sirati/Civ3Renderer-installer-tui", "main"),
+            "github:sirati/Civ3Renderer-installer-tui/main"
+        );
+        assert_eq!(
+            tui_flake_ref("path:/work/local-tui", "main"),
+            "path:/work/local-tui"
+        );
+        assert_eq!(
+            tui_flake_ref("github:sirati/Civ3Renderer-installer-tui/dev", "main"),
+            "github:sirati/Civ3Renderer-installer-tui/dev"
+        );
+    }
+
+    #[test]
+    fn parse_macos_probe_extracts_flags() {
+        assert_eq!(parse_macos_probe("XCODE=1\nRUST=0\nNIX=1\n"), (true, false, true));
+        assert_eq!(parse_macos_probe(""), (false, false, false));
+    }
+
+    #[test]
+    fn simplify_nix_hashes_hides_store_hashes() {
+        assert_eq!(
+            simplify_nix_hashes("copying path '/nix/store/0123456789abcdef0123456789abcdef-ratatui-0.29.0'"),
+            "copying path 'ratatui-0.29.0'"
+        );
+    }
+
+    #[test]
+    fn windows_post_exit_script_includes_utf8_bom_and_podman_vm_stop() {
+        let dir = env::temp_dir().join(format!("civ3r-tui-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let rpc = HostRpc {
+            dir: dir.clone(),
+            host_os: "windows".to_string(),
+        };
+        let cli = Cli {
+            host_os: "windows".to_string(),
+            backend: "podman".to_string(),
+            container_name: "civ3r-nix-builder".to_string(),
+            work_volume: "civ3r-nix-work".to_string(),
+            nix_volume: "civ3r-nix-store".to_string(),
+            podman_was_running: false,
+            repo_url: DEFAULT_CIV3R_URL.to_string(),
+            branch: "master".to_string(),
+            tui_flake: DEFAULT_TUI_FLAKE.to_string(),
+            tui_branch: "main".to_string(),
+            repo_dir: PathBuf::from("/work/Civ3Renderer"),
+            state_dir: dir.clone(),
+            tui_bin: PathBuf::from("/work/bin/civ3r-installer-tui"),
+            host_rpc_dir: Some(dir.clone()),
+            log_file: dir.join("log.txt"),
+            host_log_file: None,
+            saved_build_prog: None,
+            has_admin: true,
+            no_sandbox: true,
+            skip_self_update: true,
+            reuse_saved: false,
+            update_only: false,
+            yes: true,
+            no_tui: true,
+            dry_run: true,
+            opt_location: None,
+            opt_target: None,
+            opt_format: None,
+            opt_jobs: None,
+            opt_game_dir: None,
+            opt_ssh_target: None,
+            opt_ssh_port: None,
+            opt_ssh_key: None,
+            opt_desktop_shortcut: None,
+            opt_start_menu_shortcut: None,
+            opt_install_deb: None,
+        };
+        rpc.write_post_exit_script(&cli, false);
+        let bytes = fs::read(dir.join("post-exit.ps1")).unwrap();
+        assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
+        let body = String::from_utf8_lossy(&bytes[3..]);
+        assert!(body.contains("stop -t 2 'civ3r-nix-builder'"));
+        assert!(body.contains("podman machine stop"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
