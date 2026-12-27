@@ -512,6 +512,7 @@ export CIV3R_STEAM_API_DLL="$DLLS_DIR/bin/steam_api.dll"
 export CIV3R_NATIVE_DLL="$DLLS_DIR/native/i386-windows/civ3r_native.dll"
 [ -d "$DLLS_DIR/directplay" ] && export CIV3R_DIRECTPLAY_DIR="$DLLS_DIR/directplay"
 [ -f "$DLLS_DIR/civ3_shaders.spv" ] && export CIV3_PRECOMPILED_SPV="$DLLS_DIR/civ3_shaders.spv"
+[ -f "$DLLS_DIR/viewer_shaders.spv" ] && export VIEWER_PRECOMPILED_SPV="$DLLS_DIR/viewer_shaders.spv"
 export CARGO_TARGET_DIR="$BUILD_ROOT/target"
 
 cd "$REPO_DIR"
@@ -3135,6 +3136,7 @@ export CIV3R_STEAM_API_DLL="$HOME/Civ3Renderer-dlls/bin/steam_api.dll"
 export CIV3R_NATIVE_DLL="$HOME/Civ3Renderer-dlls/native/i386-windows/civ3r_native.dll"
 [ -d "$HOME/Civ3Renderer-dlls/directplay" ] && export CIV3R_DIRECTPLAY_DIR="$HOME/Civ3Renderer-dlls/directplay"
 [ -f "$HOME/Civ3Renderer-dlls/civ3_shaders.spv" ] && export CIV3_PRECOMPILED_SPV="$HOME/Civ3Renderer-dlls/civ3_shaders.spv"
+[ -f "$HOME/Civ3Renderer-dlls/viewer_shaders.spv" ] && export VIEWER_PRECOMPILED_SPV="$HOME/Civ3Renderer-dlls/viewer_shaders.spv"
 cd ~/Civ3Renderer
 if command -v cargo >/dev/null 2>&1; then
   bash ./tools/build-variant macos "$OUT_DIR"
