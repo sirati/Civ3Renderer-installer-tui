@@ -110,11 +110,15 @@ tui_flake_ref() {
   esac
 }
 TUI_FLAKE_REF=$(tui_flake_ref "$TUI_FLAKE" "$TUI_BRANCH")
+NIX_REFRESH_ARGS=()
+case "$TUI_FLAKE_REF" in
+  github:*|gitlab:*|sourcehut:*) NIX_REFRESH_ARGS=(--refresh) ;;
+esac
 
 set +e
 exec 3< <(nix --extra-experimental-features 'nix-command flakes' --option sandbox false \
   "${NIX_JOB_ARGS[@]}" \
-  build --no-link --print-out-paths "$TUI_FLAKE_REF" 2>&1)
+  build ${NIX_REFRESH_ARGS[@]+"${NIX_REFRESH_ARGS[@]}"} --no-link --print-out-paths "$TUI_FLAKE_REF" 2>&1)
 nix_pid=$!
 while IFS= read -r line <&3; do
   clean="${line//$'\r'/}"
@@ -181,7 +185,7 @@ chmod 0755 "${TUI_BIN}.new"
 mv -f "${TUI_BIN}.new" "$TUI_BIN"
 
 meta=$(nix --extra-experimental-features 'nix-command flakes' --option sandbox false \
-  flake metadata --json "$TUI_FLAKE_REF" 2>/dev/null || true)
+  flake metadata ${NIX_REFRESH_ARGS[@]+"${NIX_REFRESH_ARGS[@]}"} --json "$TUI_FLAKE_REF" 2>/dev/null || true)
 rev=""
 if [[ "$meta" =~ \"revision\"[[:space:]]*:[[:space:]]*\"([0-9a-f]+)\" ]]; then
   rev="${BASH_REMATCH[1]}"

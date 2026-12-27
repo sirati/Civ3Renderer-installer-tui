@@ -48,6 +48,7 @@ struct SavedChoices {
     desktop_shortcut: bool,
     start_menu_shortcut: bool,
     install_deb: bool,
+    out_dir: String,
 }
 
 impl Default for SavedChoices {
@@ -67,6 +68,7 @@ impl Default for SavedChoices {
             desktop_shortcut: true,
             start_menu_shortcut: true,
             install_deb: true,
+            out_dir: String::new(),
         }
     }
 }
@@ -183,17 +185,45 @@ fn detect_local_has_dpkg() -> bool {
         .unwrap_or(false)
 }
 
-fn tui_flake_ref(flake: &str, branch: &str) -> String {
-    if flake.starts_with("github:")
+fn is_remote_forge_flake(flake: &str) -> bool {
+    flake.starts_with("github:")
         || flake.starts_with("gitlab:")
         || flake.starts_with("sourcehut:")
-    {
+}
+
+fn tui_flake_ref(flake: &str, branch: &str) -> String {
+    if is_remote_forge_flake(flake) {
         let parts: Vec<&str> = flake.split('/').collect();
         if parts.len() == 2 && !branch.is_empty() {
             return format!("{flake}/{branch}");
         }
     }
     flake.to_string()
+}
+
+fn tui_flake_rev_ref(flake: &str, rev: &str) -> String {
+    if is_remote_forge_flake(flake) && !rev.is_empty() {
+        let parts: Vec<&str> = flake.split('/').collect();
+        if parts.len() >= 2 {
+            return format!("{}/{}/{rev}", parts[0], parts[1]);
+        }
+    }
+    flake.to_string()
+}
+
+fn prefetched_rev_matches(state_dir: &Path, repo_head: Option<&str>) -> bool {
+    let Some(head) = repo_head.filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let rev_path = state_dir
+        .parent()
+        .unwrap_or(state_dir)
+        .join(".prefetched-build-rev");
+    let Ok(raw) = fs::read_to_string(rev_path) else {
+        return false;
+    };
+    let rev = raw.trim();
+    !rev.is_empty() && rev == head
 }
 
 fn ssh_known_hosts_path(cli: &Cli) -> PathBuf {
@@ -266,6 +296,67 @@ export WGPU_BACKEND="${WGPU_BACKEND:-metal}"
 exec "$DIST_DIR/bin/civ3-play-macos" --in-process --game "$CONQ" --wine "$WINE_BIN" "$@"
 WRAP
 chmod 0755 "$OUT_DIR/play-civ3.sh"
+"#;
+
+/// Shared Bash 3.2-compatible snippet that detects any existing macOS
+/// `Civilization III.app` bundle (created via `civ3-app-macos bundle`) and
+/// upgrades its runtime binaries + app executable in place while keeping its
+/// `Contents/Resources/civ3r-app.conf`, Wine prefix, and user settings intact.
+const MACOS_APP_UPGRADE_SNIPPET: &str = r#"
+_c3r_arch=$(uname -m)
+case "$_c3r_arch" in
+  arm64|aarch64) _c3r_unix_dir=aarch64-unix ;;
+  x86_64) _c3r_unix_dir=x86_64-unix ;;
+  *) _c3r_unix_dir="" ;;
+esac
+_c3r_out_canon=$(cd "$OUT_DIR" 2>/dev/null && pwd -P || printf '%s' "$OUT_DIR")
+for _c3r_app in "$HOME/Applications/Civilization III.app" "/Applications/Civilization III.app"; do
+  _c3r_conf="$_c3r_app/Contents/Resources/civ3r-app.conf"
+  [ -f "$_c3r_conf" ] && [ -w "$_c3r_app/Contents/MacOS" ] || continue
+  _c3r_root=$(awk -F= '/^root=/{sub(/^root=/,""); print; exit}' "$_c3r_conf")
+  _c3r_home=$(awk -F= '/^env=CIV3R_HOME=/{sub(/^env=CIV3R_HOME=/,""); print; exit}' "$_c3r_conf")
+  _c3r_exec=$(awk -F= '/^exec=/{sub(/^exec=/,""); print; exit}' "$_c3r_conf")
+  _c3r_rt="$_c3r_home"
+  if [ -z "$_c3r_rt" ] && [ -n "$_c3r_exec" ]; then
+    _c3r_rt=$(dirname "$(dirname "$_c3r_exec")")
+  fi
+  if [ -z "$_c3r_rt" ] && [ -n "$_c3r_root" ]; then
+    _c3r_rt="$_c3r_root/runtime"
+  fi
+  if [ -n "$_c3r_rt" ] && [ -d "$_c3r_rt" ]; then
+    _c3r_rt_canon=$(cd "$_c3r_rt" 2>/dev/null && pwd -P || printf '%s' "$_c3r_rt")
+    if [ "$_c3r_rt_canon" != "$_c3r_out_canon" ]; then
+      mkdir -p "$_c3r_rt/bin" "$_c3r_rt/native/i386-windows"
+      for _bf in civ3-play-macos civ3-app-macos; do
+        if [ -f "$OUT_DIR/bin/$_bf" ]; then
+          install -m 755 "$OUT_DIR/bin/$_bf" "$_c3r_rt/bin/$_bf"
+          /usr/bin/codesign --force -s - "$_c3r_rt/bin/$_bf"
+        fi
+      done
+      for _df in IFC23.dll sound.dll steam_api.dll; do
+        [ -f "$OUT_DIR/bin/$_df" ] && cp -f "$OUT_DIR/bin/$_df" "$_c3r_rt/bin/$_df"
+      done
+      if [ -f "$OUT_DIR/native/i386-windows/civ3r_native.dll" ]; then
+        cp -f "$OUT_DIR/native/i386-windows/civ3r_native.dll" "$_c3r_rt/native/i386-windows/civ3r_native.dll"
+      fi
+      if [ -n "$_c3r_unix_dir" ] && [ -f "$OUT_DIR/native/$_c3r_unix_dir/civ3r_native.so" ]; then
+        mkdir -p "$_c3r_rt/native/$_c3r_unix_dir"
+        cp -f "$OUT_DIR/native/$_c3r_unix_dir/civ3r_native.so" "$_c3r_rt/native/$_c3r_unix_dir/civ3r_native.so"
+        /usr/bin/codesign --force -s - "$_c3r_rt/native/$_c3r_unix_dir/civ3r_native.so"
+      fi
+      if [ -d "$OUT_DIR/directplay" ]; then
+        mkdir -p "$_c3r_rt/directplay"
+        cp -f "$OUT_DIR/directplay"/* "$_c3r_rt/directplay/"
+      fi
+      echo "Updated existing macOS runtime: $_c3r_rt"
+    fi
+  fi
+  if [ -f "$OUT_DIR/bin/civ3-app-macos" ]; then
+    install -m 755 "$OUT_DIR/bin/civ3-app-macos" "$_c3r_app/Contents/MacOS/civ3-app-macos"
+    /usr/bin/codesign --force --deep -s - "$_c3r_app"
+    echo "Updated existing macOS app bundle: $_c3r_app"
+  fi
+done
 "#;
 
 // ---------------------------------------------------------------------------
@@ -343,7 +434,7 @@ impl HostRpc {
     /// Writes a self-contained host script into `/host-rpc/post-exit.{sh,ps1}`
     /// that the bootstrapper executes headlessly AFTER the container TUI exits
     /// (so stopping/removing the container or Podman VM never kills the TUI mid-RPC).
-    fn write_post_exit_script(&self, cli: &Cli, delete_env: bool) {
+    fn write_post_exit_script(&self, cli: &Cli, delete_env: bool, pending_deb: Option<&str>) {
         let stop_podman_vm = cli.backend == "podman"
             && !cli.podman_was_running
             && matches!(cli.host_os.as_str(), "macos" | "windows");
@@ -404,6 +495,17 @@ impl HostRpc {
                      podman machine stop >/dev/null 2>&1 || true\n\
                      printf '  \\033[32m[OK]\\033[0m Podman VM stopped\\n'\n"
                 );
+            }
+            if let Some(deb) = pending_deb {
+                let deb_q = esc(deb);
+                body.push_str(&format!(
+                    "printf '  \\033[36m[..]\\033[0m Installing Debian package (sudo password may be requested)...\\n'\n\
+                     if command -v apt-get >/dev/null 2>&1; then\n\
+                       sudo apt-get install -y --reinstall '{deb_q}' || sudo dpkg -i '{deb_q}'\n\
+                     elif command -v dpkg >/dev/null 2>&1; then\n\
+                       sudo dpkg -i '{deb_q}'\n\
+                     fi\n"
+                ));
             }
             let _ = fs::write(self.dir.join("post-exit.sh"), body);
         }
@@ -479,6 +581,7 @@ fi
         container_dlls_dir: &str,
         jobs: Option<usize>,
         game_dir: &str,
+        saved_out_dir: &str,
     ) -> Result<String, String> {
         let esc = |s: &str| s.replace('\'', "'\\''");
         let jobs_env = jobs
@@ -492,10 +595,18 @@ CN='{cn}'
 CREPO='{crepo}'
 CDLLS='{cdlls}'
 GAME_DIR='{gdir}'
+SAVED_OUT='{saved_out}'
 BUILD_ROOT="$HOME/.cache/civ3r-macos-build"
 REPO_DIR="$BUILD_ROOT/Civ3Renderer"
 DLLS_DIR="$BUILD_ROOT/macos-dlls"
-OUT_DIR="${{CIV3R_HOST_OUT_DIR:-$PWD/dist/macos}}"
+if [ -n "${{CIV3R_HOST_OUT_DIR:-}}" ]; then
+  OUT_DIR="$CIV3R_HOST_OUT_DIR"
+elif [ -n "$SAVED_OUT" ]; then
+  OUT_DIR="$SAVED_OUT"
+else
+  OUT_DIR="$HOME/Civ3Renderer/dist/macos"
+fi
+case "$OUT_DIR" in '~') OUT_DIR="$HOME" ;; '~/'*) OUT_DIR="$HOME/${{OUT_DIR#\~/}}" ;; esac
 
 mkdir -p "$BUILD_ROOT" "$DLLS_DIR" "$OUT_DIR"
 find "$REPO_DIR" -depth -delete 2>/dev/null || true
@@ -533,6 +644,7 @@ for f in "$OUT_DIR/bin/civ3-play-macos" "$OUT_DIR/bin/civ3-app-macos" "$OUT_DIR/
 done
 
 {wrapper}
+{app_upgrade}
 echo "Built and signed macOS bundle at: $OUT_DIR"
 if [ -n "$GAME_DIR" ]; then
   echo "Launch with: \"$OUT_DIR/play-civ3.sh\" \"$GAME_DIR\""
@@ -546,7 +658,9 @@ fi
             crepo = esc(container_repo),
             cdlls = esc(container_dlls_dir),
             gdir = esc(game_dir),
+            saved_out = esc(saved_out_dir),
             wrapper = MACOS_PLAY_WRAPPER_SNIPPET,
+            app_upgrade = MACOS_APP_UPGRADE_SNIPPET,
         );
         let (rc, out) = self.exec_with_timeout(&script, Duration::from_secs(3600))?;
         if rc != 0 {
@@ -775,17 +889,18 @@ done
                  $conq = $resolved\n\
                  $rt = Join-Path (Split-Path -Parent $resolved) 'civ3r-wow64'\n\
                }} else {{ throw \"Civ3Conquests.exe not found in $gdir\" }}\n\
-             }} else {{\n\
-               $rt = Join-Path $dataRoot 'dist\\windows'\n\
-             }}\n\
-             New-Item -ItemType Directory -Path $rt -Force | Out-Null\n\
-             & $ctr cp \"${{cn}}:${{art}}/.\" $rt\n\
-             if ($LASTEXITCODE -ne 0) {{ throw \"$ctr cp failed with $LASTEXITCODE\" }}\n\
-             if (-not $buildOnly) {{\n\
-               $inst = Join-Path $rt 'install-windows.ps1'\n\
-               $params = @{{ GameDir = $conq; RuntimeDir = $rt }}\n\
-               if ($noReg) {{ $params['NoRegister'] = $true }}\n\
-               & $inst @params\n\
+               $stage = Join-Path $dataRoot ('stage-' + [Guid]::NewGuid().ToString('N'))\n\
+               New-Item -ItemType Directory -Path $stage -Force | Out-Null\n\
+               try {{\n\
+                 & $ctr cp \"${{cn}}:${{art}}/.\" $stage\n\
+                 if ($LASTEXITCODE -ne 0) {{ throw \"$ctr cp failed with $LASTEXITCODE\" }}\n\
+                 $inst = Join-Path $stage 'install-windows.ps1'\n\
+                 $params = @{{ GameDir = $conq; RuntimeDir = $rt }}\n\
+                 if ($noReg) {{ $params['NoRegister'] = $true }}\n\
+                 & $inst @params\n\
+               }} finally {{\n\
+                 if (Test-Path -LiteralPath $stage) {{ Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }}\n\
+               }}\n\
                $launcher = Join-Path $rt 'Play Civilization III (Civ3Renderer).cmd'\n\
                $icon = (Join-Path $conq 'Civ3Conquests.exe') + ',0'\n\
                $shell = New-Object -ComObject WScript.Shell\n\
@@ -799,6 +914,15 @@ done
                  $sc = $shell.CreateShortcut($lnk); $sc.TargetPath = $launcher; $sc.WorkingDirectory = $rt; $sc.IconLocation = $icon; $sc.Save()\n\
                  Write-Output \"Created Start Menu shortcut: $lnk\"\n\
                }}\n\
+             }} else {{\n\
+               $rt = Join-Path $dataRoot 'dist\\windows'\n\
+               New-Item -ItemType Directory -Path $rt -Force | Out-Null\n\
+               foreach ($sub in @('dllpath', 'runtime', 'directplay')) {{\n\
+                 $old = Join-Path $rt $sub\n\
+                 if (Test-Path -LiteralPath $old) {{ Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction SilentlyContinue }}\n\
+               }}\n\
+               & $ctr cp \"${{cn}}:${{art}}/.\" $rt\n\
+               if ($LASTEXITCODE -ne 0) {{ throw \"$ctr cp failed with $LASTEXITCODE\" }}\n\
              }}\n\
              Write-Output \"Installed to: $rt\"\n",
             ctr = esc(ctr),
@@ -826,6 +950,7 @@ done
         install_deb: bool,
         has_admin: bool,
         game_dir: &str,
+        saved_out_dir: &str,
     ) -> Result<String, String> {
         let esc = |s: &str| s.replace('\'', "'\\''");
         let script = format!(
@@ -835,28 +960,43 @@ done
              ART='{art}'\n\
              KIND='{kind}'\n\
              GDIR='{gdir}'\n\
-             OUT=\"${{CIV3R_HOST_OUT_DIR:-$PWD/dist}}\"\n\
-             mkdir -p \"$OUT\"\n\
+             SAVED_OUT='{saved_out}'\n\
              if [ \"$KIND\" = 'linux-deb' ]; then\n\
+               OUT=\"${{CIV3R_HOST_OUT_DIR:-$HOME/.cache/civ3r-packages}}\"\n\
+               mkdir -p \"$OUT\"\n\
                NAME=$(basename \"$ART\")\n\
                \"$CTR\" cp \"${{CN}}:${{ART}}\" \"$OUT/$NAME\"\n\
                echo \"Copied Debian package to: $OUT/$NAME\"\n\
                if [ '{inst_deb}' = '1' ] && [ '{admin}' = '1' ]; then\n\
                  if sudo -n true 2>/dev/null; then\n\
-                   if command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y \"$OUT/$NAME\";\n\
+                   if command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y --reinstall \"$OUT/$NAME\" || sudo dpkg -i \"$OUT/$NAME\";\n\
                    elif command -v dpkg >/dev/null 2>&1; then sudo dpkg -i \"$OUT/$NAME\"; fi\n\
                  else\n\
-                   echo \"Install the package with: sudo apt install \\\"$OUT/$NAME\\\"\"\n\
+                   echo \"PENDING_SUDO_DEB=$OUT/$NAME\"\n\
+                   echo \"Will install Debian package with sudo after container exits.\"\n\
                  fi\n\
+               else\n\
+                 echo \"Install or upgrade with: sudo apt install --reinstall \\\"$OUT/$NAME\\\"\"\n\
                fi\n\
                if [ -n \"$GDIR\" ]; then\n\
                  echo \"Launch with: civ3renderer \\\"$GDIR\\\"\"\n\
                fi\n\
              else\n\
                SUB=$(basename \"$ART\")\n\
-               mkdir -p \"$OUT/$SUB\"\n\
-               \"$CTR\" cp \"${{CN}}:${{ART}}/.\" \"$OUT/$SUB/\"\n\
-               echo \"Copied output bundle to: $OUT/$SUB\"\n\
+               if [ -n \"${{CIV3R_HOST_OUT_DIR:-}}\" ]; then\n\
+                 DST=\"$CIV3R_HOST_OUT_DIR/$SUB\"\n\
+               elif [ -n \"$SAVED_OUT\" ]; then\n\
+                 DST=\"$SAVED_OUT\"\n\
+               else\n\
+                 DST=\"${{XDG_DATA_HOME:-$HOME/.local/share}}/civ3r/dist/$SUB\"\n\
+               fi\n\
+               case \"$DST\" in '~') DST=\"$HOME\" ;; '~/'*) DST=\"$HOME/${{DST#\\~/}}\" ;; esac\n\
+               mkdir -p \"$DST\"\n\
+               for _sub in bin native directplay dllpath runtime; do\n\
+                 [ -d \"$DST/$_sub\" ] && find \"$DST/$_sub\" -depth -delete 2>/dev/null || true\n\
+               done\n\
+               \"$CTR\" cp \"${{CN}}:${{ART}}/.\" \"$DST/\"\n\
+               echo \"Copied output bundle to: $DST\"\n\
                if [ -n \"$GDIR\" ]; then\n\
                  echo \"Game directory selected: $GDIR\"\n\
                fi\n\
@@ -866,6 +1006,7 @@ done
             art = esc(artifact_path),
             kind = esc(artifact_kind),
             gdir = esc(game_dir),
+            saved_out = esc(saved_out_dir),
             inst_deb = if install_deb { 1 } else { 0 },
             admin = if has_admin { 1 } else { 0 },
         );
@@ -1753,6 +1894,7 @@ fn load_saved_choices(state_dir: &Path) -> Option<SavedChoices> {
     if let Some(v) = m.get("DESKTOP_SHORTCUT") { c.desktop_shortcut = v == "1"; }
     if let Some(v) = m.get("START_MENU_SHORTCUT") { c.start_menu_shortcut = v == "1"; }
     if let Some(v) = m.get("INSTALL_DEB") { c.install_deb = v == "1"; }
+    if let Some(v) = m.get("INSTALL_OUT_DIR") { c.out_dir = v.clone(); }
     Some(c)
 }
 
@@ -1773,7 +1915,8 @@ fn save_choices(state_dir: &Path, c: &SavedChoices) {
          SSH_KEY={}\n\
          DESKTOP_SHORTCUT={}\n\
          START_MENU_SHORTCUT={}\n\
-         INSTALL_DEB={}\n",
+         INSTALL_DEB={}\n\
+         INSTALL_OUT_DIR={}\n",
         c.install_location,
         c.target_os,
         c.package_format,
@@ -1787,6 +1930,7 @@ fn save_choices(state_dir: &Path, c: &SavedChoices) {
         if c.desktop_shortcut { 1 } else { 0 },
         if c.start_menu_shortcut { 1 } else { 0 },
         if c.install_deb { 1 } else { 0 },
+        c.out_dir,
     );
     let _ = fs::write(state_dir.join("last-config.env"), body);
 }
@@ -1807,6 +1951,9 @@ fn describe_choices(c: &SavedChoices) -> String {
     }
     if !c.game_dir.is_empty() {
         parts.push(format!("game_dir={}", c.game_dir));
+    }
+    if !c.out_dir.is_empty() {
+        parts.push(format!("out_dir={}", c.out_dir));
     }
     parts.join(", ")
 }
@@ -2026,9 +2173,13 @@ fn maybe_self_update(cli: &Cli, tui: &mut Tui, step_idx: usize, choices: &SavedC
     tui.activity = "Compiling updated installer TUI...".to_string();
     tui.render(true);
 
-    let flake_ref = tui_flake_ref(&cli.tui_flake, &cli.tui_branch);
+    let flake_ref = tui_flake_rev_ref(&cli.tui_flake, &remote_rev);
     let mut cmd = nix_cmd(cli.no_sandbox, choices.jobs);
-    cmd.args(["build", "--no-link", "--print-out-paths", &flake_ref]);
+    cmd.arg("build");
+    if is_remote_forge_flake(&flake_ref) {
+        cmd.arg("--refresh");
+    }
+    cmd.args(["--no-link", "--print-out-paths", &flake_ref]);
     let mut built_store_path = String::new();
     run_streamed(tui, cmd, |line, t| {
         t.log(line);
@@ -2711,11 +2862,11 @@ fn main() {
     // so even an early error or Ctrl+C never leaves the container/VM running.
     if matches!(cli.backend.as_str(), "docker" | "podman") {
         if let Some(ref r) = rpc {
-            r.write_post_exit_script(&cli, false);
+            r.write_post_exit_script(&cli, false, None);
         }
     }
 
-    let (choices, prev_civ3r_rev, macos_plan) = resolve_interactive_choices(&cli, rpc.as_ref());
+    let (mut choices, prev_civ3r_rev, macos_plan) = resolve_interactive_choices(&cli, rpc.as_ref());
     if !cli.dry_run {
         save_choices(&cli.state_dir, &choices);
     }
@@ -2730,6 +2881,8 @@ fn main() {
         macos_hybrid && (macos_plan.install_xcode_clt || macos_plan.install_rust);
     let want_deb = choices.target_os == "linux" && choices.package_format == "deb";
     let local_container_handoff = !is_remote && !local_macos_hybrid && rpc.is_some() && container_backend;
+    let native_linux_deb_install = !is_remote && !container_backend && want_deb && choices.install_deb && cli.has_admin;
+    let native_macos_finalize = !is_remote && !container_backend && choices.target_os == "macos";
 
     // Ensure panics restore terminal raw mode and alternate screen cleanly.
     let default_panic = std::panic::take_hook();
@@ -2766,6 +2919,10 @@ fn main() {
             step_names.push(format!("Deploy over SSH to {}", choices.ssh_target));
         } else if local_container_handoff {
             step_names.push(format!("Install onto {} host via host bridge", cli.host_os));
+        } else if native_linux_deb_install {
+            step_names.push("Install Debian .deb package on this host".to_string());
+        } else if native_macos_finalize {
+            step_names.push("Sign macOS binaries & update launcher".to_string());
         }
     }
     step_names.push("Measure disk usage".to_string());
@@ -2780,8 +2937,10 @@ fn main() {
     let mut tui = Tui::new(&cli, title, step_names);
     tui.enter();
 
-    let run_result: Result<(String, String, Vec<String>), (usize, String)> = (|| {
+    let run_result: Result<(String, String, Vec<String>, Option<String>, Option<String>), (usize, String)> = (|| {
         let mut idx = 0;
+        let mut pending_host_deb: Option<String> = None;
+        let mut updated_out_dir: Option<String> = None;
 
         // Step 0: Self-update check
         tui.start_step(idx, "Checking for newer Civ3Renderer-installer-tui...");
@@ -2944,17 +3103,35 @@ fn main() {
                 &["-C", &repo_str, "fetch", "origin", &cli.branch],
             );
             run_streamed(&mut tui, fetch, |line, t| t.log(line)).map_err(|e| (idx, e))?;
-            let st_out = tool_or_nix_cmd(
-                "git",
-                "nixpkgs#git",
-                cli.no_sandbox,
-                choices.jobs,
-                &["-C", &repo_str, "status", "--porcelain"],
-            )
-            .output()
-            .map_err(|e| (idx, format!("git status failed: {e}")))?;
-            if st_out.stdout.is_empty() {
-                let target_ref = format!("origin/{}", cli.branch);
+            let target_ref = format!("origin/{}", cli.branch);
+            if container_backend {
+                let co = tool_or_nix_cmd(
+                    "git",
+                    "nixpkgs#git",
+                    cli.no_sandbox,
+                    choices.jobs,
+                    &["-C", &repo_str, "checkout", "-B", &cli.branch, "--force", &target_ref],
+                );
+                run_streamed(&mut tui, co, |line, t| t.log(line)).map_err(|e| (idx, e))?;
+            } else {
+                let st_out = tool_or_nix_cmd(
+                    "git",
+                    "nixpkgs#git",
+                    cli.no_sandbox,
+                    choices.jobs,
+                    &["-C", &repo_str, "status", "--porcelain", "--untracked-files=no"],
+                )
+                .output()
+                .map_err(|e| (idx, format!("git status failed: {e}")))?;
+                if !st_out.stdout.is_empty() {
+                    return Err((
+                        idx,
+                        format!(
+                            "local checkout '{}' has uncommitted modifications; commit or stash them before updating",
+                            cli.repo_dir.display()
+                        ),
+                    ));
+                }
                 let co = tool_or_nix_cmd(
                     "git",
                     "nixpkgs#git",
@@ -3102,7 +3279,9 @@ fi
                 } else {
                     let mut ssh_mk = ssh_tool_cmd("ssh", cli.no_sandbox, choices.jobs);
                     add_ssh_common_args(&mut ssh_mk, &cli, &choices.ssh_port, &choices.ssh_key, false, &[]);
-                    ssh_mk.arg(&choices.ssh_target).arg("mkdir -p ~/Civ3Renderer-dlls");
+                    ssh_mk
+                        .arg(&choices.ssh_target)
+                        .arg("find ~/Civ3Renderer-dlls -depth -delete 2>/dev/null || true; mkdir -p ~/Civ3Renderer-dlls");
                     run_streamed(&mut tui, ssh_mk, |line, t| t.log(line)).map_err(|e| (idx, e))?;
 
                     let mut scp = ssh_tool_cmd("scp", cli.no_sandbox, choices.jobs);
@@ -3147,6 +3326,7 @@ for f in "$OUT_DIR/bin/civ3-play-macos" "$OUT_DIR/bin/civ3-app-macos" "$OUT_DIR/
   [ -f "$f" ] && /usr/bin/codesign --force -s - "$f"
 done
 {wrapper}
+{app_upgrade}
 if [ -n "$GAME_DIR" ]; then
   echo "Launch on remote Mac with: \"$OUT_DIR/play-civ3.sh\" \"$GAME_DIR\""
 fi
@@ -3155,6 +3335,7 @@ fi
                         url_q = url_q,
                         gdir_q = gdir_q,
                         wrapper = MACOS_PLAY_WRAPPER_SNIPPET,
+                        app_upgrade = MACOS_APP_UPGRADE_SNIPPET,
                     );
                     cmd.arg(&choices.ssh_target).arg(remote_script);
                     run_streamed(&mut tui, cmd, |line, t| t.log(line)).map_err(|e| (idx, e))?;
@@ -3181,16 +3362,19 @@ fi
                             &dlls_dir,
                             choices.jobs,
                             &choices.game_dir,
+                            &choices.out_dir,
                         )
                         .map_err(|e| (idx, e))?;
                     for line in out.lines() {
                         tui.log(line);
                         if let Some(p) = line.strip_prefix("Built and signed macOS bundle at: ") {
-                            artifact_path = p.trim().to_string();
+                            let trimmed = p.trim().to_string();
+                            updated_out_dir = Some(trimmed.clone());
+                            artifact_path = trimmed;
                         }
                     }
                     if artifact_path.is_empty() {
-                        artifact_path = "dist/macos".to_string();
+                        artifact_path = "~/Civ3Renderer/dist/macos".to_string();
                     }
                     tui.complete_step(idx, "built & signed on Mac", false);
                 }
@@ -3216,7 +3400,11 @@ fi
                 }
                 tui.complete_step(idx, "dry-run", false);
             } else {
-                let use_saved = if cli.repo_url == DEFAULT_CIV3R_URL && cli.branch == "master" {
+                let repo_head = read_repo_head(&cli.repo_dir, cli.no_sandbox, choices.jobs);
+                let use_saved = if cli.repo_url == DEFAULT_CIV3R_URL
+                    && cli.branch == "master"
+                    && prefetched_rev_matches(&cli.state_dir, repo_head.as_deref())
+                {
                     cli.saved_build_prog.as_ref().filter(|p| {
                         p.exists()
                             && p.file_name()
@@ -3339,24 +3527,45 @@ fi
                         run_streamed(&mut tui, scp, |line, t| t.log(line)).map_err(|e| (idx, e))?;
 
                         if choices.install_deb {
+                            let install_cmd = "sudo -n apt-get install -y --reinstall /tmp/civ3renderer_0.1.0_amd64.deb || sudo -n dpkg -i /tmp/civ3renderer_0.1.0_amd64.deb";
                             let mut ssh = ssh_tool_cmd("ssh", cli.no_sandbox, choices.jobs);
-                            ssh.arg("-t");
                             add_ssh_common_args(&mut ssh, &cli, &choices.ssh_port, &choices.ssh_key, false, &[]);
-                            ssh.arg(&choices.ssh_target)
-                                .arg("sudo apt-get install -y /tmp/civ3renderer_0.1.0_amd64.deb || sudo dpkg -i /tmp/civ3renderer_0.1.0_amd64.deb");
-                            run_streamed(&mut tui, ssh, |line, t| t.log(line)).map_err(|e| (idx, e))?;
+                            ssh.arg(&choices.ssh_target).arg(install_cmd);
+                            if let Err(err) = run_streamed(&mut tui, ssh, |line, t| t.log(line)) {
+                                if !cli.yes && io::stdin().is_terminal() {
+                                    tui.log("Remote sudo requires a password; prompting interactively...");
+                                    tui.exit();
+                                    let mut ssh_tty = ssh_tool_cmd("ssh", cli.no_sandbox, choices.jobs);
+                                    ssh_tty.arg("-t");
+                                    add_ssh_common_args(&mut ssh_tty, &cli, &choices.ssh_port, &choices.ssh_key, false, &[]);
+                                    ssh_tty.arg(&choices.ssh_target).arg(
+                                        "sudo apt-get install -y --reinstall /tmp/civ3renderer_0.1.0_amd64.deb || sudo dpkg -i /tmp/civ3renderer_0.1.0_amd64.deb",
+                                    );
+                                    let st = ssh_tty.status();
+                                    tui.enter();
+                                    match st {
+                                        Ok(s) if s.success() => {}
+                                        Ok(s) => return Err((idx, format!("remote .deb install exited with {s}"))),
+                                        Err(e) => return Err((idx, format!("remote .deb install failed: {e}"))),
+                                    }
+                                } else {
+                                    return Err((idx, err));
+                                }
+                            }
                         }
                     } else {
                         let mut ssh_mk = ssh_tool_cmd("ssh", cli.no_sandbox, choices.jobs);
                         add_ssh_common_args(&mut ssh_mk, &cli, &choices.ssh_port, &choices.ssh_key, false, &[]);
-                        ssh_mk.arg(&choices.ssh_target).arg("mkdir -p ~/civ3renderer-dist");
+                        ssh_mk.arg(&choices.ssh_target).arg(
+                            "find ~/civ3renderer-dist/linux -depth -delete 2>/dev/null || true; mkdir -p ~/civ3renderer-dist/linux",
+                        );
                         run_streamed(&mut tui, ssh_mk, |line, t| t.log(line)).map_err(|e| (idx, e))?;
 
                         let mut scp = ssh_tool_cmd("scp", cli.no_sandbox, choices.jobs);
                         scp.arg("-r");
                         add_ssh_common_args(&mut scp, &cli, &choices.ssh_port, &choices.ssh_key, true, &[]);
-                        scp.arg(&artifact_path)
-                            .arg(format!("{}:~/civ3renderer-dist/", choices.ssh_target));
+                        scp.arg(format!("{artifact_path}/."))
+                            .arg(format!("{}:~/civ3renderer-dist/linux/", choices.ssh_target));
                         run_streamed(&mut tui, scp, |line, t| t.log(line)).map_err(|e| (idx, e))?;
                     }
                     tui.complete_step(idx, "deployed", false);
@@ -3392,20 +3601,113 @@ fi
                             choices.install_deb,
                             cli.has_admin,
                             &choices.game_dir,
+                            &choices.out_dir,
                         )
                         .map_err(|e| (idx, e))?
                     };
                     for line in out.lines() {
+                        if let Some(deb) = line.strip_prefix("PENDING_SUDO_DEB=") {
+                            pending_host_deb = Some(deb.trim().to_string());
+                            continue;
+                        }
                         tui.log(line);
                         if let Some(p) = line.strip_prefix("Installed to: ") {
                             artifact_path = p.trim().to_string();
                         } else if let Some(p) = line.strip_prefix("Copied output bundle to: ") {
-                            artifact_path = p.trim().to_string();
+                            let trimmed = p.trim().to_string();
+                            updated_out_dir = Some(trimmed.clone());
+                            artifact_path = trimmed;
                         } else if let Some(p) = line.strip_prefix("Copied Debian package to: ") {
                             artifact_path = p.trim().to_string();
                         }
                     }
-                    tui.complete_step(idx, "installed on host", false);
+                    let note = if pending_host_deb.is_some() {
+                        "copied; sudo install after exit"
+                    } else {
+                        "installed on host"
+                    };
+                    tui.complete_step(idx, note, false);
+                }
+                idx += 1;
+            } else if native_linux_deb_install {
+                tui.start_step(idx, "Installing Debian .deb package on this host...");
+                if cli.dry_run {
+                    tui.log(&format!(
+                        "[dry-run] Would install {artifact_path} with sudo apt-get install -y --reinstall"
+                    ));
+                    thread::sleep(Duration::from_millis(120));
+                    tui.complete_step(idx, "dry-run", false);
+                } else {
+                    let has_nopass = Command::new("sudo")
+                        .args(["-n", "true"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    let deb_q = shell_single_quote(&artifact_path);
+                    let sh_cmd = format!(
+                        "if command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y --reinstall {deb_q} || sudo dpkg -i {deb_q}; \
+                         elif command -v dpkg >/dev/null 2>&1; then sudo dpkg -i {deb_q}; \
+                         else echo 'apt-get/dpkg not found' >&2; exit 1; fi"
+                    );
+                    if has_nopass {
+                        let mut cmd = Command::new("bash");
+                        cmd.args(["-c", &sh_cmd]);
+                        run_streamed(&mut tui, cmd, |line, t| t.log(line)).map_err(|e| (idx, e))?;
+                        tui.complete_step(idx, "installed", false);
+                    } else if !cli.yes && io::stdin().is_terminal() {
+                        tui.log("Requesting sudo password to install Debian package...");
+                        tui.exit();
+                        let st = Command::new("bash").args(["-c", &sh_cmd]).status();
+                        tui.enter();
+                        match st {
+                            Ok(s) if s.success() => tui.complete_step(idx, "installed", false),
+                            Ok(s) => return Err((idx, format!("Debian package install exited with {s}"))),
+                            Err(e) => return Err((idx, format!("Debian package install failed: {e}"))),
+                        }
+                    } else {
+                        tui.log(&format!(
+                            "Non-interactive sudo unavailable; install manually with: sudo apt install --reinstall \"{artifact_path}\""
+                        ));
+                        tui.complete_step(idx, "needs sudo", true);
+                    }
+                }
+                idx += 1;
+            } else if native_macos_finalize {
+                tui.start_step(idx, "Ad-hoc signing macOS binaries & updating launcher...");
+                if cli.dry_run {
+                    tui.log(&format!(
+                        "[dry-run] Would sign {artifact_path}, write play-civ3.sh, and update Civilization III.app if present"
+                    ));
+                    thread::sleep(Duration::from_millis(120));
+                    tui.complete_step(idx, "dry-run", false);
+                } else {
+                    let out_q = shell_single_quote(&artifact_path);
+                    let gdir_q = shell_single_quote(&choices.game_dir);
+                    let finalize_sh = format!(
+                        r#"set -euo pipefail
+OUT_DIR={out_q}
+GAME_DIR={gdir_q}
+for f in "$OUT_DIR/bin/civ3-play-macos" "$OUT_DIR/bin/civ3-app-macos" "$OUT_DIR/native/aarch64-unix/civ3r_native.so" "$OUT_DIR/native/x86_64-unix/civ3r_native.so"; do
+  [ -f "$f" ] && /usr/bin/codesign --force -s - "$f"
+done
+{wrapper}
+{app_upgrade}
+if [ -n "$GAME_DIR" ]; then
+  echo "Launch with: \"$OUT_DIR/play-civ3.sh\" \"$GAME_DIR\""
+fi
+"#,
+                        out_q = out_q,
+                        gdir_q = gdir_q,
+                        wrapper = MACOS_PLAY_WRAPPER_SNIPPET,
+                        app_upgrade = MACOS_APP_UPGRADE_SNIPPET,
+                    );
+                    let mut cmd = Command::new("bash");
+                    cmd.args(["-c", &finalize_sh]);
+                    run_streamed(&mut tui, cmd, |line, t| t.log(line)).map_err(|e| (idx, e))?;
+                    updated_out_dir = Some(artifact_path.clone());
+                    tui.complete_step(idx, "signed & ready", false);
                 }
                 idx += 1;
             }
@@ -3433,10 +3735,10 @@ fi
         tui.render(true);
         thread::sleep(Duration::from_millis(200));
 
-        Ok((artifact_path, artifact_kind, usage))
+        Ok((artifact_path, artifact_kind, usage, pending_host_deb, updated_out_dir))
     })();
 
-    let (artifact_path, artifact_kind, usage) = match run_result {
+    let (artifact_path, artifact_kind, usage, pending_host_deb, updated_out_dir) = match run_result {
         Ok(v) => {
             tui.exit();
             v
@@ -3458,6 +3760,15 @@ fi
             std::process::exit(1);
         }
     };
+
+    if !cli.dry_run {
+        if let Some(out_dir) = updated_out_dir {
+            if choices.out_dir != out_dir {
+                choices.out_dir = out_dir;
+                save_choices(&cli.state_dir, &choices);
+            }
+        }
+    }
 
     println!();
     println!("Civ3Renderer installer finished.");
@@ -3507,7 +3818,7 @@ fi
             );
         }
         if let Some(ref r) = rpc {
-            r.write_post_exit_script(&cli, delete_env);
+            r.write_post_exit_script(&cli, delete_env, pending_host_deb.as_deref());
         }
     }
 }
@@ -3616,12 +3927,119 @@ mod tests {
             opt_start_menu_shortcut: None,
             opt_install_deb: None,
         };
-        rpc.write_post_exit_script(&cli, false);
+        rpc.write_post_exit_script(&cli, false, None);
         let bytes = fs::read(dir.join("post-exit.ps1")).unwrap();
         assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
         let body = String::from_utf8_lossy(&bytes[3..]);
         assert!(body.contains("stop -t 2 'civ3r-nix-builder'"));
         assert!(body.contains("podman machine stop"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tui_flake_rev_ref_pins_exact_commit_for_forge_refs() {
+        assert_eq!(
+            tui_flake_rev_ref("github:sirati/Civ3Renderer-installer-tui", "deadbeef1234"),
+            "github:sirati/Civ3Renderer-installer-tui/deadbeef1234"
+        );
+        assert_eq!(
+            tui_flake_rev_ref("github:sirati/Civ3Renderer-installer-tui/main", "deadbeef1234"),
+            "github:sirati/Civ3Renderer-installer-tui/deadbeef1234"
+        );
+        assert_eq!(
+            tui_flake_rev_ref("path:/work/local-tui", "deadbeef1234"),
+            "path:/work/local-tui"
+        );
+        assert!(is_remote_forge_flake("github:sirati/Civ3Renderer-installer-tui"));
+        assert!(!is_remote_forge_flake("path:/work/local-tui"));
+    }
+
+    #[test]
+    fn prefetched_rev_matches_validates_exact_head() {
+        let base = env::temp_dir().join(format!("civ3r-prefetch-test-{}", std::process::id()));
+        let state = base.join("state");
+        let _ = fs::create_dir_all(&state);
+        assert!(!prefetched_rev_matches(&state, Some("abc1234")));
+        fs::write(base.join(".prefetched-build-rev"), "abc1234\n").unwrap();
+        assert!(prefetched_rev_matches(&state, Some("abc1234")));
+        assert!(!prefetched_rev_matches(&state, Some("def5678")));
+        assert!(!prefetched_rev_matches(&state, None));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn saved_choices_round_trip_and_backward_compat_out_dir() {
+        let dir = env::temp_dir().join(format!("civ3r-cfg-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(
+            dir.join("last-config.env"),
+            "INSTALL_LOCATION=local\nTARGET_OS=macos\nPACKAGE_FORMAT=bundle\nGAME_DIR=/Users/test/Civ3\n",
+        )
+        .unwrap();
+        let legacy = load_saved_choices(&dir).unwrap();
+        assert_eq!(legacy.target_os, "macos");
+        assert_eq!(legacy.out_dir, "");
+
+        let mut updated = legacy;
+        updated.out_dir = "/Users/test/Civ3Renderer/dist/macos".to_string();
+        save_choices(&dir, &updated);
+        let reloaded = load_saved_choices(&dir).unwrap();
+        assert_eq!(reloaded.out_dir, "/Users/test/Civ3Renderer/dist/macos");
+        assert!(describe_choices(&reloaded).contains("out_dir=/Users/test/Civ3Renderer/dist/macos"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unix_post_exit_script_stages_reinstall_deb_after_container_stop() {
+        let dir = env::temp_dir().join(format!("civ3r-unix-post-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let rpc = HostRpc {
+            dir: dir.clone(),
+            host_os: "linux".to_string(),
+        };
+        let cli = Cli {
+            host_os: "linux".to_string(),
+            backend: "podman".to_string(),
+            container_name: "civ3r-nix-builder".to_string(),
+            work_volume: "civ3r-nix-work".to_string(),
+            nix_volume: "civ3r-nix-store".to_string(),
+            podman_was_running: true,
+            repo_url: DEFAULT_CIV3R_URL.to_string(),
+            branch: "master".to_string(),
+            tui_flake: DEFAULT_TUI_FLAKE.to_string(),
+            tui_branch: "main".to_string(),
+            repo_dir: PathBuf::from("/work/Civ3Renderer"),
+            state_dir: dir.clone(),
+            tui_bin: PathBuf::from("/work/bin/civ3r-installer-tui"),
+            host_rpc_dir: Some(dir.clone()),
+            log_file: dir.join("log.txt"),
+            host_log_file: None,
+            saved_build_prog: None,
+            has_admin: true,
+            no_sandbox: true,
+            skip_self_update: true,
+            reuse_saved: false,
+            update_only: false,
+            yes: false,
+            no_tui: true,
+            dry_run: true,
+            opt_location: None,
+            opt_target: None,
+            opt_format: None,
+            opt_jobs: None,
+            opt_game_dir: None,
+            opt_ssh_target: None,
+            opt_ssh_port: None,
+            opt_ssh_key: None,
+            opt_desktop_shortcut: None,
+            opt_start_menu_shortcut: None,
+            opt_install_deb: None,
+        };
+        rpc.write_post_exit_script(&cli, false, Some("/home/u/.cache/civ3r-packages/civ3renderer_0.1.0_amd64.deb"));
+        let body = fs::read_to_string(dir.join("post-exit.sh")).unwrap();
+        let stop_pos = body.find("stop -t 2 'civ3r-nix-builder'").unwrap();
+        let deb_pos = body.find("apt-get install -y --reinstall '/home/u/.cache/civ3r-packages/civ3renderer_0.1.0_amd64.deb'").unwrap();
+        assert!(deb_pos > stop_pos);
         let _ = fs::remove_dir_all(&dir);
     }
 }
